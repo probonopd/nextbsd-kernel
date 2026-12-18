@@ -21,6 +21,8 @@ rp1_gpio now applies a pin configuration whose pins sit in child nodes, as
 in the Pi firmware's rp1_uart0_14_15 group, and registers such groups:
 before, fdt_pinctrl_configure() skipped them without a word and the pins
 stayed plain GPIO inputs.
+dev.gpio.N.pinmux shows every RP1 pin's FUNCSEL, CTRL and PADS register,
+since gpioctl only shows a pin's GPIO view.
 
 An RP1 UART is behind PCIe and cannot be the console cninit() probes. With
 hw.uart.late_console="<alias or path>[:<baud>]" (115200 by default) uart(4)
@@ -30,7 +32,7 @@ The generic FDT front end honors the tunable too.
 ---
  sys/arm/broadcom/bcm2835/rp1_clk.c  |  21 +++-
  sys/arm/broadcom/bcm2835/rp1_clk.h  |   1 +
- sys/arm/broadcom/bcm2835/rp1_gpio.c |  46 +++++++--
+ sys/arm/broadcom/bcm2835/rp1_gpio.c |  83 ++++++++++++++--
  sys/arm/broadcom/bcm2835/rp1_uart.c | 145 ++++++++++++++++++++++++++++
  sys/conf/files.arm64                |   1 +
  sys/dev/uart/uart.h                 |   1 +
@@ -40,7 +42,7 @@ The generic FDT front end honors the tunable too.
  sys/dev/uart/uart_cpu_fdt.h         |   2 +
  sys/dev/uart/uart_dev_pl011.c       |   2 +-
  sys/dev/uart/uart_tty.c             |  40 ++++++++
- 12 files changed, 302 insertions(+), 14 deletions(-)
+ 12 files changed, 339 insertions(+), 14 deletions(-)
  create mode 100644 sys/arm/broadcom/bcm2835/rp1_uart.c
 
 diff --git a/sys/arm/broadcom/bcm2835/rp1_clk.c b/sys/arm/broadcom/bcm2835/rp1_clk.c
@@ -120,10 +122,19 @@ index f501fdb3..c1a7e369 100644
  #define	RP1_CLK_PWM1		18
  
 diff --git a/sys/arm/broadcom/bcm2835/rp1_gpio.c b/sys/arm/broadcom/bcm2835/rp1_gpio.c
-index daeb8be9..cc1af322 100644
+index daeb8be9..f0c9dfbe 100644
 --- a/sys/arm/broadcom/bcm2835/rp1_gpio.c
 +++ b/sys/arm/broadcom/bcm2835/rp1_gpio.c
-@@ -495,16 +495,14 @@ rp1_gpio_parse_pin(const char *name, int *pinp)
+@@ -60,6 +60,8 @@
+ #include <sys/module.h>
+ #include <sys/mutex.h>
+ #include <sys/rman.h>
++#include <sys/sbuf.h>
++#include <sys/sysctl.h>
+ 
+ #include <machine/bus.h>
+ 
+@@ -495,16 +497,14 @@ rp1_gpio_parse_pin(const char *name, int *pinp)
   * tree bug worth failing on rather than muxing to something arbitrary.
   */
  static int
@@ -141,7 +152,7 @@ index daeb8be9..cc1af322 100644
  	error = 0;
  
  	function = NULL;
-@@ -600,6 +598,38 @@ rp1_gpio_configure(device_t dev, phandle_t cfgxref)
+@@ -600,6 +600,68 @@ rp1_gpio_configure(device_t dev, phandle_t cfgxref)
  	return (error);
  }
  
@@ -177,10 +188,40 @@ index daeb8be9..cc1af322 100644
 +	return (0);
 +}
 +
++/*
++ * dev.gpio.N.pinmux: every pin's CTRL (FUNCSEL in bits 4:0) and PADS
++ * register. gpioctl only shows the RIO view of a pin, and reading these
++ * through /dev/mem across PCIe can take the machine down, so this is the
++ * way to see what a pin is muxed to.
++ */
++static int
++rp1_gpio_sysctl_pinmux(SYSCTL_HANDLER_ARGS)
++{
++	struct rp1_gpio_softc *sc = arg1;
++	struct sbuf sb;
++	uint32_t ctrl, pad;
++	int bank, bit, error, pin;
++
++	sbuf_new_for_sysctl(&sb, NULL, 2048, req);
++	for (pin = 0; pin < RP1_GPIO_NPINS; pin++) {
++		if (rp1_gpio_decode(pin, &bank, &bit) != 0)
++			continue;
++		RP1_LOCK(sc);
++		ctrl = rp1_rd(sc->iob, bank, RP1_IOB_CTRL(bit));
++		pad = rp1_rd(sc->pads, bank, RP1_PADS(bit));
++		RP1_UNLOCK(sc);
++		sbuf_printf(&sb, "\ngpio%d fsel %u ctrl %#010x pad %#04x", pin,
++		    ctrl & RP1_CTRL_FUNCSEL_MASK, ctrl, pad);
++	}
++	error = sbuf_finish(&sb);
++	sbuf_delete(&sb);
++	return (error);
++}
++
  static int
  rp1_gpio_probe(device_t dev)
  {
-@@ -644,11 +674,13 @@ rp1_gpio_attach(device_t dev)
+@@ -644,11 +706,18 @@ rp1_gpio_attach(device_t dev)
  	}
  
  	/*
@@ -195,6 +236,11 @@ index daeb8be9..cc1af322 100644
  	 */
 -	fdt_pinctrl_register(dev, "pins");
 +	fdt_pinctrl_register(dev, NULL);
++
++	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
++	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "pinmux",
++	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
++	    rp1_gpio_sysctl_pinmux, "A", "FUNCSEL, CTRL and PADS of every pin");
  
  	bus_attach_children(dev);
  	return (0);
