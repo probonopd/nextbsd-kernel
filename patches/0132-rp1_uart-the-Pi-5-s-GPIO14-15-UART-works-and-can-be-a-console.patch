@@ -17,6 +17,11 @@ UART clock from RP1's 50 MHz crystal through rp1_clk, which gains the
 integer-only UART divider, applies the node's pin configuration and then
 hands the PL011 to uart(4). uart_pl011_class is exported for that.
 
+rp1_gpio now applies a pin configuration whose pins sit in child nodes, as
+in the Pi firmware's rp1_uart0_14_15 group, and registers such groups:
+before, fdt_pinctrl_configure() skipped them without a word and the pins
+stayed plain GPIO inputs.
+
 An RP1 UART is behind PCIe and cannot be the console cninit() probes. With
 hw.uart.late_console="<alias or path>[:<baud>]" (115200 by default) uart(4)
 gives the matching UART a console sysdev at attach, initializes it and adds
@@ -25,6 +30,7 @@ The generic FDT front end honors the tunable too.
 ---
  sys/arm/broadcom/bcm2835/rp1_clk.c  |  21 +++-
  sys/arm/broadcom/bcm2835/rp1_clk.h  |   1 +
+ sys/arm/broadcom/bcm2835/rp1_gpio.c |  46 +++++++--
  sys/arm/broadcom/bcm2835/rp1_uart.c | 145 ++++++++++++++++++++++++++++
  sys/conf/files.arm64                |   1 +
  sys/dev/uart/uart.h                 |   1 +
@@ -34,7 +40,7 @@ The generic FDT front end honors the tunable too.
  sys/dev/uart/uart_cpu_fdt.h         |   2 +
  sys/dev/uart/uart_dev_pl011.c       |   2 +-
  sys/dev/uart/uart_tty.c             |  40 ++++++++
- 11 files changed, 263 insertions(+), 7 deletions(-)
+ 12 files changed, 302 insertions(+), 14 deletions(-)
  create mode 100644 sys/arm/broadcom/bcm2835/rp1_uart.c
 
 diff --git a/sys/arm/broadcom/bcm2835/rp1_clk.c b/sys/arm/broadcom/bcm2835/rp1_clk.c
@@ -113,6 +119,85 @@ index f501fdb3..c1a7e369 100644
  #define	RP1_CLK_PWM0		17
  #define	RP1_CLK_PWM1		18
  
+diff --git a/sys/arm/broadcom/bcm2835/rp1_gpio.c b/sys/arm/broadcom/bcm2835/rp1_gpio.c
+index daeb8be9..cc1af322 100644
+--- a/sys/arm/broadcom/bcm2835/rp1_gpio.c
++++ b/sys/arm/broadcom/bcm2835/rp1_gpio.c
+@@ -495,16 +495,14 @@ rp1_gpio_parse_pin(const char *name, int *pinp)
+  * tree bug worth failing on rather than muxing to something arbitrary.
+  */
+ static int
+-rp1_gpio_configure(device_t dev, phandle_t cfgxref)
++rp1_gpio_configure_node(device_t dev, phandle_t node)
+ {
+ 	struct rp1_gpio_softc *sc = device_get_softc(dev);
+ 	char *function, *pins, *p;
+-	phandle_t node;
+ 	uint32_t ctrl, oldctrl, pad;
+ 	ssize_t len;
+ 	int bank, bit, error, fsel, i, pin;
+ 
+-	node = OF_node_from_xref(cfgxref);
+ 	error = 0;
+ 
+ 	function = NULL;
+@@ -600,6 +598,38 @@ rp1_gpio_configure(device_t dev, phandle_t cfgxref)
+ 	return (error);
+ }
+ 
++/*
++ * fdt_pinctrl(9) entry point. A configuration is either one such node or, as
++ * the Pi firmware's device tree has it for most groups, a node whose
++ * children are (rp1_uart0_14_15 { pin_txd { ... }; pin_rxd { ... }; }).
++ */
++static int
++rp1_gpio_configure(device_t dev, phandle_t cfgxref)
++{
++	phandle_t child, node;
++	int error, n;
++
++	node = OF_node_from_xref(cfgxref);
++	if (OF_hasprop(node, "pins"))
++		return (rp1_gpio_configure_node(dev, node));
++
++	n = 0;
++	for (child = OF_child(node); child != 0; child = OF_peer(child)) {
++		if (!OF_hasprop(child, "pins"))
++			continue;
++		error = rp1_gpio_configure_node(dev, child);
++		if (error != 0)
++			return (error);
++		n++;
++	}
++	if (n == 0) {
++		device_printf(dev, "pin configuration %#x names no pins\n",
++		    (u_int)cfgxref);
++		return (ENOENT);
++	}
++	return (0);
++}
++
+ static int
+ rp1_gpio_probe(device_t dev)
+ {
+@@ -644,11 +674,13 @@ rp1_gpio_attach(device_t dev)
+ 	}
+ 
+ 	/*
+-	 * "pins" is the property naming the pins inside a configuration node.
+-	 * Consumers reach this through fdt_pinctrl_configure_by_name(); no
+-	 * pin is muxed here at attach time.
++	 * Every node below: a consumer's pinctrl-0 may name a group whose
++	 * children hold "pins", and with "pins" as the filter the group
++	 * would not be registered, so fdt_pinctrl_configure() skipped it
++	 * without a word. Consumers reach this through
++	 * fdt_pinctrl_configure_by_name(); no pin is muxed here at attach.
+ 	 */
+-	fdt_pinctrl_register(dev, "pins");
++	fdt_pinctrl_register(dev, NULL);
+ 
+ 	bus_attach_children(dev);
+ 	return (0);
 diff --git a/sys/arm/broadcom/bcm2835/rp1_uart.c b/sys/arm/broadcom/bcm2835/rp1_uart.c
 new file mode 100644
 index 00000000..49d1a405
