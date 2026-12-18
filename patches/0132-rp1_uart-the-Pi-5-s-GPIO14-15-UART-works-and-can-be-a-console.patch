@@ -23,6 +23,9 @@ before, fdt_pinctrl_configure() skipped them without a word and the pins
 stayed plain GPIO inputs.
 dev.gpio.N.pinmux shows every RP1 pin's FUNCSEL, CTRL and PADS register,
 since gpioctl only shows a pin's GPIO view.
+dev.uart.N.rp1_regs shows the uartclk generator's CTRL, DIV_INT and SEL
+and the PL011 control and status registers, to tell a clock that never
+started from a UART left disabled.
 
 An RP1 UART is behind PCIe and cannot be the console cninit() probes. With
 hw.uart.late_console="<alias or path>[:<baud>]" (115200 by default) uart(4)
@@ -30,23 +33,23 @@ gives the matching UART a console sysdev at attach, initializes it and adds
 it with cnadd(). Output before the attach goes only to the early console.
 The generic FDT front end honors the tunable too.
 ---
- sys/arm/broadcom/bcm2835/rp1_clk.c  |  21 +++-
- sys/arm/broadcom/bcm2835/rp1_clk.h  |   1 +
- sys/arm/broadcom/bcm2835/rp1_gpio.c |  83 ++++++++++++++--
- sys/arm/broadcom/bcm2835/rp1_uart.c | 145 ++++++++++++++++++++++++++++
+ sys/arm/broadcom/bcm2835/rp1_clk.c  |  48 ++++++-
+ sys/arm/broadcom/bcm2835/rp1_clk.h  |   4 +
+ sys/arm/broadcom/bcm2835/rp1_gpio.c |  83 ++++++++++-
+ sys/arm/broadcom/bcm2835/rp1_uart.c | 208 ++++++++++++++++++++++++++++
  sys/conf/files.arm64                |   1 +
  sys/dev/uart/uart.h                 |   1 +
  sys/dev/uart/uart_bus.h             |   4 +
- sys/dev/uart/uart_bus_fdt.c         |  48 ++++++++-
+ sys/dev/uart/uart_bus_fdt.c         |  48 ++++++-
  sys/dev/uart/uart_core.c            |   5 +
  sys/dev/uart/uart_cpu_fdt.h         |   2 +
  sys/dev/uart/uart_dev_pl011.c       |   2 +-
- sys/dev/uart/uart_tty.c             |  40 ++++++++
- 12 files changed, 339 insertions(+), 14 deletions(-)
+ sys/dev/uart/uart_tty.c             |  40 ++++++
+ 12 files changed, 432 insertions(+), 14 deletions(-)
  create mode 100644 sys/arm/broadcom/bcm2835/rp1_uart.c
 
 diff --git a/sys/arm/broadcom/bcm2835/rp1_clk.c b/sys/arm/broadcom/bcm2835/rp1_clk.c
-index 1c052b69..3b4018f5 100644
+index 1c052b69..759b91e8 100644
 --- a/sys/arm/broadcom/bcm2835/rp1_clk.c
 +++ b/sys/arm/broadcom/bcm2835/rp1_clk.c
 @@ -39,7 +39,7 @@
@@ -58,7 +61,16 @@ index 1c052b69..3b4018f5 100644
   *
   * UNPROVEN ON HARDWARE. Written against the vendor driver and the device tree,
   * not against a board: the only Pi 5-family machine available has no fan, and
-@@ -84,11 +84,12 @@ struct rp1_clk_leaf {
+@@ -67,6 +67,8 @@
+ #define	RP1_CLK_CTRL_ENABLE		(1u << 11)
+ #define	RP1_CLK_CTRL_AUXSRC_MASK	0x000003e0u
+ #define	RP1_CLK_CTRL_AUXSRC_SHIFT	5
++/* One-hot status of the source actually in use, 0 while none runs. */
++#define	RP1_CLK_SEL_OFF			0x0c
+ 
+ /* The divider is 16.16 fixed point, split across two registers. */
+ #define	RP1_CLK_DIV_FRAC_BITS		16
+@@ -84,11 +86,12 @@ struct rp1_clk_leaf {
  	const char	*name;
  	bus_size_t	ctrl;
  	bus_size_t	div_int;
@@ -72,7 +84,7 @@ index 1c052b69..3b4018f5 100644
  	{ RP1_CLK_PWM0, "pwm0", 0x00074, 0x00078, 0x0007c, 2 },
  	{ RP1_CLK_PWM1, "pwm1", 0x00084, 0x00088, 0x0008c, 2 },
  };
-@@ -157,6 +158,13 @@ rp1_clk_enable(device_t dev, u_int id, uint64_t freq)
+@@ -157,6 +160,13 @@ rp1_clk_enable(device_t dev, u_int id, uint64_t freq)
  		return (EINVAL);
  
  	div = rp1_clk_choose_div(freq);
@@ -86,7 +98,7 @@ index 1c052b69..3b4018f5 100644
  
  	mtx_lock(&sc->mtx);
  
-@@ -167,8 +175,9 @@ rp1_clk_enable(device_t dev, u_int id, uint64_t freq)
+@@ -167,8 +177,9 @@ rp1_clk_enable(device_t dev, u_int id, uint64_t freq)
  	 */
  	bus_write_4(sc->res, leaf->div_int,
  	    (uint32_t)(div >> RP1_CLK_DIV_FRAC_BITS));
@@ -98,7 +110,7 @@ index 1c052b69..3b4018f5 100644
  
  	ctrl = bus_read_4(sc->res, leaf->ctrl);
  	ctrl &= ~RP1_CLK_CTRL_AUXSRC_MASK;
-@@ -216,7 +225,9 @@ rp1_clk_get_freq(device_t dev, u_int id)
+@@ -216,7 +227,9 @@ rp1_clk_get_freq(device_t dev, u_int id)
  	mtx_lock(&sc->mtx);
  	div = (uint64_t)bus_read_4(sc->res, leaf->div_int) <<
  	    RP1_CLK_DIV_FRAC_BITS;
@@ -109,8 +121,40 @@ index 1c052b69..3b4018f5 100644
  	mtx_unlock(&sc->mtx);
  
  	if (div == 0)
+@@ -225,6 +238,31 @@ rp1_clk_get_freq(device_t dev, u_int id)
+ 	return ((((RP1_XOSC_FREQ << RP1_CLK_DIV_FRAC_BITS) + div / 2) / div));
+ }
+ 
++/*
++ * Raw CTRL, DIV_INT and SEL of one clock, for consumers that report them:
++ * get_freq only computes from the divider and cannot show whether the
++ * generator really runs.
++ */
++int
++rp1_clk_read_regs(device_t dev, u_int id, uint32_t *ctrl, uint32_t *div,
++    uint32_t *sel)
++{
++	struct rp1_clk_softc *sc = device_get_softc(dev);
++	const struct rp1_clk_leaf *leaf;
++
++	leaf = rp1_clk_find(id);
++	if (leaf == NULL)
++		return (ENOENT);
++
++	mtx_lock(&sc->mtx);
++	*ctrl = bus_read_4(sc->res, leaf->ctrl);
++	*div = bus_read_4(sc->res, leaf->div_int);
++	*sel = bus_read_4(sc->res, leaf->ctrl + RP1_CLK_SEL_OFF);
++	mtx_unlock(&sc->mtx);
++
++	return (0);
++}
++
+ static int
+ rp1_clk_probe(device_t dev)
+ {
 diff --git a/sys/arm/broadcom/bcm2835/rp1_clk.h b/sys/arm/broadcom/bcm2835/rp1_clk.h
-index f501fdb3..c1a7e369 100644
+index f501fdb3..7e747df2 100644
 --- a/sys/arm/broadcom/bcm2835/rp1_clk.h
 +++ b/sys/arm/broadcom/bcm2835/rp1_clk.h
 @@ -27,6 +27,7 @@
@@ -121,6 +165,14 @@ index f501fdb3..c1a7e369 100644
  #define	RP1_CLK_PWM0		17
  #define	RP1_CLK_PWM1		18
  
+@@ -47,4 +48,7 @@ int	rp1_clk_disable(device_t dev, u_int id);
+  */
+ uint64_t rp1_clk_get_freq(device_t dev, u_int id);
+ 
++int	rp1_clk_read_regs(device_t dev, u_int id, uint32_t *ctrl,
++	    uint32_t *div, uint32_t *sel);
++
+ #endif /* _ARM_BROADCOM_BCM2835_RP1_CLK_H_ */
 diff --git a/sys/arm/broadcom/bcm2835/rp1_gpio.c b/sys/arm/broadcom/bcm2835/rp1_gpio.c
 index daeb8be9..f0c9dfbe 100644
 --- a/sys/arm/broadcom/bcm2835/rp1_gpio.c
@@ -246,10 +298,10 @@ index daeb8be9..f0c9dfbe 100644
  	return (0);
 diff --git a/sys/arm/broadcom/bcm2835/rp1_uart.c b/sys/arm/broadcom/bcm2835/rp1_uart.c
 new file mode 100644
-index 00000000..49d1a405
+index 00000000..e0b0c487
 --- /dev/null
 +++ b/sys/arm/broadcom/bcm2835/rp1_uart.c
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,208 @@
 +/*
 + * Copyright (c) 2026 Simon Peter
 + *
@@ -277,6 +329,8 @@ index 00000000..49d1a405
 +#include <sys/bus.h>
 +#include <sys/kernel.h>
 +#include <sys/module.h>
++#include <sys/sbuf.h>
++#include <sys/sysctl.h>
 +
 +#include <machine/bus.h>
 +
@@ -286,6 +340,7 @@ index 00000000..49d1a405
 +#include <dev/fdt/fdt_pinctrl.h>
 +
 +#include <dev/uart/uart.h>
++#include <dev/uart/uart_cpu.h>
 +#include <dev/uart/uart_bus.h>
 +#include <dev/uart/uart_cpu_fdt.h>
 +
@@ -328,39 +383,95 @@ index 00000000..49d1a405
 +		device_printf(dev, "cannot configure pins: %d\n", error);
 +}
 +
++/*
++ * "uartclk" is the first of the two clocks; the bus clock runs.
++ * OF_getencprop() returns the length of the whole property, which holds
++ * both, so anything shorter than one entry is the error.
++ */
++static int
++rp1_uart_uartclk(device_t dev, device_t *clkdev, u_int *id)
++{
++	pcell_t cells[2];
++	ssize_t len;
++
++	len = OF_getencprop(ofw_bus_get_node(dev), "clocks", cells,
++	    sizeof(cells));
++	if (len < (ssize_t)sizeof(cells)) {
++		device_printf(dev, "no uartclk\n");
++		return (ENXIO);
++	}
++	*clkdev = OF_device_from_xref(cells[0]);
++	if (*clkdev == NULL) {
++		device_printf(dev, "uartclk provider not attached\n");
++		return (ENXIO);
++	}
++	*id = cells[1];
++	return (0);
++}
++
++/*
++ * dev.uart.N.rp1_regs: the uartclk generator and the PL011 control and
++ * status registers. A dead line can be a clock that never started or a
++ * UART left disabled, and on RP1 /dev/mem is no way to tell: an access
++ * across PCIe there has reset the machine. DR is left out, reading it
++ * would eat a received byte.
++ */
++static int
++rp1_uart_sysctl_regs(SYSCTL_HANDLER_ARGS)
++{
++	device_t clkdev, dev = arg1;
++	struct uart_softc *sc = device_get_softc(dev);
++	struct uart_bas *bas = &sc->sc_bas;
++	struct sbuf sb;
++	uint32_t cr, ctrl, div, fbrd, fr, ibrd, imsc, lcrh, ris, sel;
++	u_int id;
++	int error;
++
++	error = rp1_uart_uartclk(dev, &clkdev, &id);
++	if (error != 0)
++		return (error);
++	error = rp1_clk_read_regs(clkdev, id, &ctrl, &div, &sel);
++	if (error != 0)
++		return (error);
++
++	/* Word offsets; the bas shifts them by regshft. */
++	uart_lock(sc->sc_hwmtx);
++	fr = uart_getreg(bas, 0x06);
++	ibrd = uart_getreg(bas, 0x09);
++	fbrd = uart_getreg(bas, 0x0a);
++	lcrh = uart_getreg(bas, 0x0b);
++	cr = uart_getreg(bas, 0x0c);
++	imsc = uart_getreg(bas, 0x0e);
++	ris = uart_getreg(bas, 0x0f);
++	uart_unlock(sc->sc_hwmtx);
++
++	sbuf_new_for_sysctl(&sb, NULL, 256, req);
++	sbuf_printf(&sb, "clk ctrl %#x div %#x sel %#x; pl011 cr %#x "
++	    "fr %#x ibrd %u fbrd %u lcr_h %#x imsc %#x ris %#x", ctrl, div,
++	    sel, cr, fr, ibrd, fbrd, lcrh, imsc, ris);
++	error = sbuf_finish(&sb);
++	sbuf_delete(&sb);
++	return (error);
++}
++
 +static int
 +rp1_uart_attach(device_t dev)
 +{
 +	struct uart_softc *sc;
 +	device_t clkdev;
-+	phandle_t node;
-+	pcell_t cells[2];
-+	ssize_t len;
 +	uint64_t freq;
++	u_int id;
 +	int error;
 +
-+	/*
-+	 * "uartclk" is the first of the two clocks; the bus clock runs.
-+	 * OF_getencprop() returns the length of the whole property, which
-+	 * holds both, so anything shorter than one entry is the error.
-+	 */
-+	node = ofw_bus_get_node(dev);
-+	len = OF_getencprop(node, "clocks", cells, sizeof(cells));
-+	if (len < (ssize_t)sizeof(cells)) {
-+		device_printf(dev, "no uartclk\n");
-+		return (ENXIO);
-+	}
-+	clkdev = OF_device_from_xref(cells[0]);
-+	if (clkdev == NULL) {
-+		device_printf(dev, "uartclk provider not attached\n");
-+		return (ENXIO);
-+	}
-+	error = rp1_clk_enable(clkdev, cells[1], RP1_UART_CLK_FREQ);
++	error = rp1_uart_uartclk(dev, &clkdev, &id);
++	if (error != 0)
++		return (error);
++	error = rp1_clk_enable(clkdev, id, RP1_UART_CLK_FREQ);
 +	if (error != 0) {
 +		device_printf(dev, "cannot enable uartclk: %d\n", error);
 +		return (error);
 +	}
-+	freq = rp1_clk_get_freq(clkdev, cells[1]);
++	freq = rp1_clk_get_freq(clkdev, id);
 +	if (freq != RP1_UART_CLK_FREQ) {
 +		device_printf(dev, "uartclk runs at %ju Hz, not %d\n",
 +		    (uintmax_t)freq, RP1_UART_CLK_FREQ);
@@ -376,6 +487,10 @@ index 00000000..49d1a405
 +	error = uart_bus_attach(dev);
 +	if (error != 0)
 +		return (error);
++	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
++	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "rp1_regs",
++	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, dev, 0,
++	    rp1_uart_sysctl_regs, "A", "uartclk and PL011 registers");
 +	config_intrhook_oneshot(rp1_uart_mux_pins, dev);
 +	return (0);
 +}
