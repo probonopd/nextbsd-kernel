@@ -45,7 +45,7 @@ The generic FDT front end honors the tunable too.
  sys/arm/broadcom/bcm2835/rp1_clk.c  |  48 ++++++-
  sys/arm/broadcom/bcm2835/rp1_clk.h  |   4 +
  sys/arm/broadcom/bcm2835/rp1_gpio.c |  83 ++++++++++-
- sys/arm/broadcom/bcm2835/rp1_uart.c | 208 ++++++++++++++++++++++++++++
+ sys/arm/broadcom/bcm2835/rp1_uart.c | 216 ++++++++++++++++++++++++++++
  sys/conf/files.arm64                |   1 +
  sys/dev/uart/uart.h                 |   1 +
  sys/dev/uart/uart_bus.h             |   4 +
@@ -54,7 +54,7 @@ The generic FDT front end honors the tunable too.
  sys/dev/uart/uart_cpu_fdt.h         |   2 +
  sys/dev/uart/uart_dev_pl011.c       |   2 +-
  sys/dev/uart/uart_tty.c             |  49 ++++++-
- 12 files changed, 445 insertions(+), 15 deletions(-)
+ 12 files changed, 453 insertions(+), 15 deletions(-)
  create mode 100644 sys/arm/broadcom/bcm2835/rp1_uart.c
 
 diff --git a/sys/arm/broadcom/bcm2835/rp1_clk.c b/sys/arm/broadcom/bcm2835/rp1_clk.c
@@ -307,10 +307,10 @@ index daeb8be9..f0c9dfbe 100644
  	return (0);
 diff --git a/sys/arm/broadcom/bcm2835/rp1_uart.c b/sys/arm/broadcom/bcm2835/rp1_uart.c
 new file mode 100644
-index 00000000..e0b0c487
+index 00000000..37e8d788
 --- /dev/null
 +++ b/sys/arm/broadcom/bcm2835/rp1_uart.c
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,216 @@
 +/*
 + * Copyright (c) 2026 Simon Peter
 + *
@@ -454,10 +454,18 @@ index 00000000..e0b0c487
 +	ris = uart_getreg(bas, 0x0f);
 +	uart_unlock(sc->sc_hwmtx);
 +
-+	sbuf_new_for_sysctl(&sb, NULL, 256, req);
++	sbuf_new_for_sysctl(&sb, NULL, 384, req);
 +	sbuf_printf(&sb, "clk ctrl %#x div %#x sel %#x; pl011 cr %#x "
 +	    "fr %#x ibrd %u fbrd %u lcr_h %#x imsc %#x ris %#x", ctrl, div,
 +	    sel, cr, fr, ibrd, fbrd, lcrh, imsc, ris);
++	/*
++	 * Where received bytes stop: the ring indices move when the ISR
++	 * drains the FIFO, and the flags gate the hand-over to the tty.
++	 */
++	sbuf_printf(&sb, "; rx put %d get %d size %d opened %d quelch %d "
++	    "leaving %d ttypend %#x", sc->sc_rxput, sc->sc_rxget,
++	    sc->sc_rxbufsz, sc->sc_opened, sc->sc_isquelch, sc->sc_leaving,
++	    sc->sc_ttypend);
 +	error = sbuf_finish(&sb);
 +	sbuf_delete(&sb);
 +	return (error);
