@@ -1,0 +1,482 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:32:44 +0100
+Subject: [PATCH] rp1_uart: the Pi 5's GPIO14/15 UART works and can be a
+ console
+
+The RP1 UARTs ("arm,pl011-axi") matched no driver, so UART0 on pins 8 and
+10 of the Pi 5's 40-pin header was unusable and kernel output could only be
+read on the 3-pin debug connector. rp1_uart now attaches them, and the new
+hw.uart.late_console tunable makes one a console as soon as it attaches,
+next to the early console, so panics and hangs can be captured on the
+header.
+
+The PCIe controller resets RP1 when it attaches, which turns the UART clock
+off and puts the pins back on their default function, so rp1_uart runs the
+UART clock from RP1's 50 MHz crystal through rp1_clk, which gains the
+integer-only UART divider, applies the node's pin configuration and then
+hands the PL011 to uart(4). uart_pl011_class is exported for that.
+
+An RP1 UART is behind PCIe and cannot be the console cninit() probes. With
+hw.uart.late_console="<alias or path>[:<baud>]" (115200 by default) uart(4)
+gives the matching UART a console sysdev at attach, initializes it and adds
+it with cnadd(). Output before the attach goes only to the early console.
+The generic FDT front end honors the tunable too.
+---
+ sys/arm/broadcom/bcm2835/rp1_clk.c  |  21 ++++-
+ sys/arm/broadcom/bcm2835/rp1_clk.h  |   1 +
+ sys/arm/broadcom/bcm2835/rp1_uart.c | 140 ++++++++++++++++++++++++++++
+ sys/conf/files.arm64                |   1 +
+ sys/dev/uart/uart.h                 |   1 +
+ sys/dev/uart/uart_bus.h             |   4 +
+ sys/dev/uart/uart_bus_fdt.c         |  48 +++++++++-
+ sys/dev/uart/uart_core.c            |   5 +
+ sys/dev/uart/uart_cpu_fdt.h         |   2 +
+ sys/dev/uart/uart_dev_pl011.c       |   2 +-
+ sys/dev/uart/uart_tty.c             |  40 ++++++++
+ 11 files changed, 258 insertions(+), 7 deletions(-)
+ create mode 100644 sys/arm/broadcom/bcm2835/rp1_uart.c
+
+diff --git a/sys/arm/broadcom/bcm2835/rp1_clk.c b/sys/arm/broadcom/bcm2835/rp1_clk.c
+index 1c052b69..3b4018f5 100644
+--- a/sys/arm/broadcom/bcm2835/rp1_clk.c
++++ b/sys/arm/broadcom/bcm2835/rp1_clk.c
+@@ -39,7 +39,7 @@
+  * CTRL register's SRC field is unused -- the vendor's table gives them
+  * clk_src_mask = 0, so its set_parent writes nothing there -- and selection is
+  * entirely by AUXSRC, which indexes that clock's own auxiliary parent list.
+- * xosc sits at index 2 in both PWM lists.
++ * xosc sits at index 2 in the PWM and UART lists.
+  *
+  * UNPROVEN ON HARDWARE. Written against the vendor driver and the device tree,
+  * not against a board: the only Pi 5-family machine available has no fan, and
+@@ -84,11 +84,12 @@ struct rp1_clk_leaf {
+ 	const char	*name;
+ 	bus_size_t	ctrl;
+ 	bus_size_t	div_int;
+-	bus_size_t	div_frac;
++	bus_size_t	div_frac;	/* 0: integer divider only */
+ 	u_int		auxsrc;		/* index of xosc in this clock's aux list */
+ };
+ 
+ static const struct rp1_clk_leaf rp1_clk_leaves[] = {
++	{ RP1_CLK_UART, "uart", 0x00054, 0x00058, 0, 2 },
+ 	{ RP1_CLK_PWM0, "pwm0", 0x00074, 0x00078, 0x0007c, 2 },
+ 	{ RP1_CLK_PWM1, "pwm1", 0x00084, 0x00088, 0x0008c, 2 },
+ };
+@@ -157,6 +158,13 @@ rp1_clk_enable(device_t dev, u_int id, uint64_t freq)
+ 		return (EINVAL);
+ 
+ 	div = rp1_clk_choose_div(freq);
++	/*
++	 * Without a fractional register the divider has to be whole: a
++	 * rounded one would leave the clock off the requested rate.
++	 */
++	if (leaf->div_frac == 0 &&
++	    (div & (RP1_CLK_DIV_ONE - 1)) != 0)
++		return (EINVAL);
+ 
+ 	mtx_lock(&sc->mtx);
+ 
+@@ -167,8 +175,9 @@ rp1_clk_enable(device_t dev, u_int id, uint64_t freq)
+ 	 */
+ 	bus_write_4(sc->res, leaf->div_int,
+ 	    (uint32_t)(div >> RP1_CLK_DIV_FRAC_BITS));
+-	bus_write_4(sc->res, leaf->div_frac,
+-	    (uint32_t)div << RP1_CLK_DIV_FRAC_BITS);
++	if (leaf->div_frac != 0)
++		bus_write_4(sc->res, leaf->div_frac,
++		    (uint32_t)div << RP1_CLK_DIV_FRAC_BITS);
+ 
+ 	ctrl = bus_read_4(sc->res, leaf->ctrl);
+ 	ctrl &= ~RP1_CLK_CTRL_AUXSRC_MASK;
+@@ -216,7 +225,9 @@ rp1_clk_get_freq(device_t dev, u_int id)
+ 	mtx_lock(&sc->mtx);
+ 	div = (uint64_t)bus_read_4(sc->res, leaf->div_int) <<
+ 	    RP1_CLK_DIV_FRAC_BITS;
+-	div |= bus_read_4(sc->res, leaf->div_frac) >> RP1_CLK_DIV_FRAC_BITS;
++	if (leaf->div_frac != 0)
++		div |= bus_read_4(sc->res, leaf->div_frac) >>
++		    RP1_CLK_DIV_FRAC_BITS;
+ 	mtx_unlock(&sc->mtx);
+ 
+ 	if (div == 0)
+diff --git a/sys/arm/broadcom/bcm2835/rp1_clk.h b/sys/arm/broadcom/bcm2835/rp1_clk.h
+index f501fdb3..c1a7e369 100644
+--- a/sys/arm/broadcom/bcm2835/rp1_clk.h
++++ b/sys/arm/broadcom/bcm2835/rp1_clk.h
+@@ -27,6 +27,7 @@
+  * actually handles are listed -- see the comment at the top of rp1_clk.c for
+  * why that is a short list on purpose.
+  */
++#define	RP1_CLK_UART		15
+ #define	RP1_CLK_PWM0		17
+ #define	RP1_CLK_PWM1		18
+ 
+diff --git a/sys/arm/broadcom/bcm2835/rp1_uart.c b/sys/arm/broadcom/bcm2835/rp1_uart.c
+new file mode 100644
+index 00000000..d0a6a24a
+--- /dev/null
++++ b/sys/arm/broadcom/bcm2835/rp1_uart.c
+@@ -0,0 +1,140 @@
++/*
++ * Copyright (c) 2026 Simon Peter
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * The UARTs of RP1, the southbridge of the Raspberry Pi 5 family: PL011s
++ * ("arm,pl011-axi"), UART0 on GPIO14/15 of the 40-pin header.
++ *
++ * The generic FDT front end cannot run them: the PCIe controller resets RP1
++ * when it attaches (PERST#), which leaves the UART's clock off and its pins
++ * on their default function, whatever the firmware set up. So this front
++ * end runs the UART clock straight off RP1's 50 MHz crystal before it hands
++ * the PL011 to uart(4), and applies the node's pin configuration.
++ *
++ * Being behind PCIe, the UART is not there when the early console is
++ * chosen; hw.uart.late_console makes it a console from its attach on. Its
++ * output reaches the pins once they are muxed, when every driver has
++ * attached.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/bus.h>
++#include <sys/kernel.h>
++#include <sys/module.h>
++
++#include <machine/bus.h>
++
++#include <dev/ofw/openfirm.h>
++#include <dev/ofw/ofw_bus.h>
++#include <dev/ofw/ofw_bus_subr.h>
++#include <dev/fdt/fdt_pinctrl.h>
++
++#include <dev/uart/uart.h>
++#include <dev/uart/uart_bus.h>
++#include <dev/uart/uart_cpu_fdt.h>
++
++#include <arm/broadcom/bcm2835/rp1_clk.h>
++
++/* The crystal: a divide by one, so rp1_clk needs no PLL. */
++#define	RP1_UART_CLK_FREQ	50000000
++
++static struct ofw_compat_data compat_data[] = {
++	{ "arm,pl011-axi",	1 },
++	{ NULL,			0 }
++};
++
++static int
++rp1_uart_probe(device_t dev)
++{
++
++	if (!ofw_bus_status_okay(dev))
++		return (ENXIO);
++	if (ofw_bus_search_compatible(dev, compat_data)->ocd_data == 0)
++		return (ENXIO);
++
++	device_set_desc(dev, "RP1 PL011 UART");
++	return (BUS_PROBE_DEFAULT);
++}
++
++/*
++ * Not at attach: serial@30000 sorts before gpio@d0000, so RP1's pin
++ * controller is not registered yet, and fdt_pinctrl_configure_by_name()
++ * then silently does nothing.
++ */
++static void
++rp1_uart_mux_pins(void *arg)
++{
++	device_t dev = arg;
++	int error;
++
++	error = fdt_pinctrl_configure_by_name(dev, "default");
++	if (error != 0)
++		device_printf(dev, "cannot configure pins: %d\n", error);
++}
++
++static int
++rp1_uart_attach(device_t dev)
++{
++	struct uart_softc *sc;
++	device_t clkdev;
++	phandle_t node;
++	pcell_t cells[2];
++	uint64_t freq;
++	int error;
++
++	/* "uartclk" is the first of the two clocks; the bus clock runs. */
++	node = ofw_bus_get_node(dev);
++	if (OF_getencprop(node, "clocks", cells, sizeof(cells)) !=
++	    (ssize_t)sizeof(cells)) {
++		device_printf(dev, "no uartclk\n");
++		return (ENXIO);
++	}
++	clkdev = OF_device_from_xref(cells[0]);
++	if (clkdev == NULL) {
++		device_printf(dev, "uartclk provider not attached\n");
++		return (ENXIO);
++	}
++	error = rp1_clk_enable(clkdev, cells[1], RP1_UART_CLK_FREQ);
++	if (error != 0) {
++		device_printf(dev, "cannot enable uartclk: %d\n", error);
++		return (error);
++	}
++	freq = rp1_clk_get_freq(clkdev, cells[1]);
++	if (freq != RP1_UART_CLK_FREQ) {
++		device_printf(dev, "uartclk runs at %ju Hz, not %d\n",
++		    (uintmax_t)freq, RP1_UART_CLK_FREQ);
++		return (ENXIO);
++	}
++
++	sc = device_get_softc(dev);
++	sc->sc_class = &uart_pl011_class;
++	error = uart_bus_probe(dev, 2, 4, (int)freq, 0, 0, 0);
++	if (error != 0)
++		return (error);
++	sc->sc_late_console = uart_fdt_late_console(dev);
++	error = uart_bus_attach(dev);
++	if (error != 0)
++		return (error);
++	config_intrhook_oneshot(rp1_uart_mux_pins, dev);
++	return (0);
++}
++
++static device_method_t rp1_uart_methods[] = {
++	DEVMETHOD(device_probe,		rp1_uart_probe),
++	DEVMETHOD(device_attach,	rp1_uart_attach),
++	DEVMETHOD(device_detach,	uart_bus_detach),
++
++	DEVMETHOD_END
++};
++
++static driver_t rp1_uart_driver = {
++	uart_driver_name,
++	rp1_uart_methods,
++	sizeof(struct uart_softc),
++};
++
++DRIVER_MODULE(rp1_uart, simplebus, rp1_uart_driver, 0, 0);
+diff --git a/sys/conf/files.arm64 b/sys/conf/files.arm64
+index dfba6051..7d907fdf 100644
+--- a/sys/conf/files.arm64
++++ b/sys/conf/files.arm64
+@@ -608,6 +608,7 @@ arm/broadcom/bcm2835/rp1.c				optional soc_brcm_bcm2712 fdt pci
+ arm/broadcom/bcm2835/rp1_clk.c				optional soc_brcm_bcm2712 fdt pci
+ arm/broadcom/bcm2835/rp1_gpio.c				optional soc_brcm_bcm2712 gpio fdt pci
+ arm/broadcom/bcm2835/rp1_pwm.c				optional soc_brcm_bcm2712 pwm fdt pci
++arm/broadcom/bcm2835/rp1_uart.c				optional soc_brcm_bcm2712 uart fdt pci
+ arm/broadcom/bcm2835/bcm2838_xhci.c			optional soc_brcm_bcm2838 fdt pci xhci
+ arm/broadcom/bcm2835/raspberrypi_gpio.c			optional soc_brcm_bcm2837 gpio fdt | soc_brcm_bcm2838 gpio fdt
+ arm/broadcom/bcm2835/raspberrypi_virtgpio.c		optional soc_brcm_bcm2837 gpio fdt | soc_brcm_bcm2838 gpio fdt
+diff --git a/sys/dev/uart/uart.h b/sys/dev/uart/uart.h
+index b9401996..e7fcd1ff 100644
+--- a/sys/dev/uart/uart.h
++++ b/sys/dev/uart/uart.h
+@@ -116,6 +116,7 @@ struct uart_class;
+ SET_DECLARE(uart_class_set, struct uart_class);
+ 
+ extern struct uart_class uart_ns8250_class __attribute__((weak));
++extern struct uart_class uart_pl011_class __attribute__((weak));
+ extern struct uart_class uart_quicc_class __attribute__((weak));
+ extern struct uart_class uart_z8530_class __attribute__((weak));
+ 
+diff --git a/sys/dev/uart/uart_bus.h b/sys/dev/uart/uart_bus.h
+index a605e3d2..8a64abf6 100644
+--- a/sys/dev/uart/uart_bus.h
++++ b/sys/dev/uart/uart_bus.h
+@@ -98,6 +98,9 @@ struct uart_softc {
+ 	bool		sc_polled:1;	/* This UART has no interrupts. */
+ 	bool		sc_txbusy:1;	/* This UART is transmitting. */
+ 	bool		sc_isquelch:1;	/* This UART has input squelched. */
++
++	/* Baud rate to become a console at attach, or 0. */
++	int		sc_late_console;
+ 	bool		sc_testintr:1;	/* This UART is under int. testing. */
+ 
+ 	struct uart_devinfo *sc_sysdev;	/* System device (or NULL). */
+@@ -150,6 +153,7 @@ int uart_bus_sysdev(device_t dev);
+ void uart_sched_softih(struct uart_softc *, uint32_t);
+ 
+ int uart_tty_attach(struct uart_softc *);
++int uart_tty_late_console(struct uart_softc *);
+ int uart_tty_detach(struct uart_softc *);
+ struct mtx *uart_tty_getlock(struct uart_softc *);
+ void uart_tty_intr(void *arg);
+diff --git a/sys/dev/uart/uart_bus_fdt.c b/sys/dev/uart/uart_bus_fdt.c
+index 95763854..0dffe086 100644
+--- a/sys/dev/uart/uart_bus_fdt.c
++++ b/sys/dev/uart/uart_bus_fdt.c
+@@ -35,6 +35,7 @@
+ #include <sys/systm.h>
+ #include <sys/bus.h>
+ #include <sys/kernel.h>
++#include <sys/limits.h>
+ #include <sys/module.h>
+ 
+ #include <machine/bus.h>
+@@ -49,10 +50,12 @@
+ 
+ static int uart_fdt_probe(device_t);
+ 
++#define	UART_FDT_LATE_CONSOLE_BAUD	115200
++
+ static device_method_t uart_fdt_methods[] = {
+ 	/* Device interface */
+ 	DEVMETHOD(device_probe,		uart_fdt_probe),
+-	DEVMETHOD(device_attach,	uart_bus_attach),
++	DEVMETHOD(device_attach,	uart_fdt_attach),
+ 	DEVMETHOD(device_detach,	uart_bus_detach),
+ 	DEVMETHOD_END
+ };
+@@ -63,6 +66,49 @@ static driver_t uart_fdt_driver = {
+ 	sizeof(struct uart_softc),
+ };
+ 
++/*
++ * hw.uart.late_console names a UART that becomes a console when it attaches,
++ * next to the early console from stdout-path: "<alias or /path>[:<baud>]",
++ * e.g. "serial0" or "/axi/pcie@1000120000/rp1/serial@30000:115200". Returns
++ * the baud rate if the tunable names dev, 0 otherwise.
++ */
++int
++uart_fdt_late_console(device_t dev)
++{
++	char buf[128], *opt;
++	phandle_t node;
++	u_long baud;
++
++	if (!getenv_string("hw.uart.late_console", buf, sizeof(buf)))
++		return (0);
++	baud = UART_FDT_LATE_CONSOLE_BAUD;
++	opt = strchr(buf, ':');
++	if (opt != NULL) {
++		*opt++ = '\0';
++		baud = strtoul(opt, NULL, 10);
++		if (baud == 0 || baud > INT_MAX) {
++			device_printf(dev, "hw.uart.late_console: bad baud "
++			    "rate \"%s\"\n", opt);
++			return (0);
++		}
++	}
++	/* OF_finddevice() resolves an alias as well as a full path. */
++	node = OF_finddevice(buf);
++	if (node == -1 || node != ofw_bus_get_node(dev))
++		return (0);
++	return ((int)baud);
++}
++
++int
++uart_fdt_attach(device_t dev)
++{
++	struct uart_softc *sc;
++
++	sc = device_get_softc(dev);
++	sc->sc_late_console = uart_fdt_late_console(dev);
++	return (uart_bus_attach(dev));
++}
++
+ int
+ uart_fdt_get_clock(phandle_t node, pcell_t *cell)
+ {
+diff --git a/sys/dev/uart/uart_core.c b/sys/dev/uart/uart_core.c
+index 0ee43f6d..19ea87f6 100644
+--- a/sys/dev/uart/uart_core.c
++++ b/sys/dev/uart/uart_core.c
+@@ -656,6 +656,11 @@ uart_bus_attach(device_t dev)
+ 		printf("\n");
+ 	}
+ 
++	/* An early console is already this device's sysdev. */
++	if (sc->sc_late_console != 0 &&
++	    (sc->sc_sysdev != NULL || uart_tty_late_console(sc) != 0))
++		sc->sc_late_console = 0;
++
+ 	if (sc->sc_sysdev != NULL) {
+ 		if (sc->sc_sysdev->baudrate == 0) {
+ 			if (UART_IOCTL(sc, UART_IOCTL_BAUD,
+diff --git a/sys/dev/uart/uart_cpu_fdt.h b/sys/dev/uart/uart_cpu_fdt.h
+index 52cfaa1c..92422c85 100644
+--- a/sys/dev/uart/uart_cpu_fdt.h
++++ b/sys/dev/uart/uart_cpu_fdt.h
+@@ -53,5 +53,7 @@ int uart_cpu_fdt_probe(struct uart_class **, bus_space_tag_t *,
+ int uart_fdt_get_clock(phandle_t node, pcell_t *cell);
+ int uart_fdt_get_shift(phandle_t node, pcell_t *cell);
+ int uart_fdt_get_io_width(phandle_t node, pcell_t *cell);
++int uart_fdt_late_console(device_t dev);
++int uart_fdt_attach(device_t dev);
+ 
+ #endif /* _DEV_UART_CPU_FDT_H_ */
+diff --git a/sys/dev/uart/uart_dev_pl011.c b/sys/dev/uart/uart_dev_pl011.c
+index ae3c4d32..247a80cd 100644
+--- a/sys/dev/uart/uart_dev_pl011.c
++++ b/sys/dev/uart/uart_dev_pl011.c
+@@ -370,7 +370,7 @@ static kobj_method_t uart_pl011_methods[] = {
+ 	KOBJMETHOD_END
+ };
+ 
+-static struct uart_class uart_pl011_class = {
++struct uart_class uart_pl011_class = {
+ 	"pl011",
+ 	uart_pl011_methods,
+ 	sizeof(struct uart_pl011_softc),
+diff --git a/sys/dev/uart/uart_tty.c b/sys/dev/uart/uart_tty.c
+index 7f0f730b..fdabc59f 100644
+--- a/sys/dev/uart/uart_tty.c
++++ b/sys/dev/uart/uart_tty.c
+@@ -416,6 +416,42 @@ static struct ttydevsw uart_tty_class = {
+ 	.tsw_busy	= uart_tty_busy,
+ };
+ 
++/*
++ * Make an attaching UART a console. One behind a bus that is enumerated
++ * late, such as the Pi 5's RP1 behind PCIe, cannot be the console that
++ * cninit() probes: its registers are not reachable yet, or not yet set
++ * up. It joins the active consoles when it attaches instead, so kernel
++ * output, panics and ddb reach it from then on; earlier output goes only
++ * to the early console.
++ */
++int
++uart_tty_late_console(struct uart_softc *sc)
++{
++	struct uart_devinfo *di;
++	struct consdev *cp;
++
++	di = malloc(sizeof(*di), M_DEVBUF, M_WAITOK | M_ZERO);
++	cp = malloc(sizeof(*cp), M_DEVBUF, M_WAITOK | M_ZERO);
++	di->ops = uart_getops(sc->sc_class);
++	di->bas = sc->sc_bas;
++	di->baudrate = sc->sc_late_console;
++	di->databits = 8;
++	di->stopbits = 1;
++	di->parity = UART_PARITY_NONE;
++	di->type = UART_DEV_CONSOLE;
++	di->hwmtx = sc->sc_hwmtx;
++	di->sc = sc;
++	di->cookie = cp;
++	cp->cn_ops = &uart_consdev_ops;
++	cp->cn_arg = di;
++	cp->cn_pri = CN_NORMAL;
++	strlcpy(cp->cn_name, uart_driver_name, sizeof(cp->cn_name));
++	uart_init(di);
++	uart_add_sysdev(di);
++	sc->sc_sysdev = di;
++	return (0);
++}
++
+ int
+ uart_tty_attach(struct uart_softc *sc)
+ {
+@@ -430,6 +466,10 @@ uart_tty_attach(struct uart_softc *sc)
+ 		sprintf(((struct consdev *)sc->sc_sysdev->cookie)->cn_name,
+ 		    "ttyu%r", unit);
+ 		tty_init_console(tp, sc->sc_sysdev->baudrate);
++		if (sc->sc_late_console != 0 &&
++		    cnadd(sc->sc_sysdev->cookie) != 0)
++			device_printf(sc->sc_dev,
++			    "no free console slot, not a console\n");
+ 	}
+ 
+ 	swi_add(&tty_intr_event, uart_driver_name, uart_tty_intr, sc, SWI_TTY,
