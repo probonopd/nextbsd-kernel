@@ -23,18 +23,18 @@ gives the matching UART a console sysdev at attach, initializes it and adds
 it with cnadd(). Output before the attach goes only to the early console.
 The generic FDT front end honors the tunable too.
 ---
- sys/arm/broadcom/bcm2835/rp1_clk.c  |  21 ++++-
+ sys/arm/broadcom/bcm2835/rp1_clk.c  |  21 +++-
  sys/arm/broadcom/bcm2835/rp1_clk.h  |   1 +
- sys/arm/broadcom/bcm2835/rp1_uart.c | 140 ++++++++++++++++++++++++++++
+ sys/arm/broadcom/bcm2835/rp1_uart.c | 145 ++++++++++++++++++++++++++++
  sys/conf/files.arm64                |   1 +
  sys/dev/uart/uart.h                 |   1 +
  sys/dev/uart/uart_bus.h             |   4 +
- sys/dev/uart/uart_bus_fdt.c         |  48 +++++++++-
+ sys/dev/uart/uart_bus_fdt.c         |  48 ++++++++-
  sys/dev/uart/uart_core.c            |   5 +
  sys/dev/uart/uart_cpu_fdt.h         |   2 +
  sys/dev/uart/uart_dev_pl011.c       |   2 +-
  sys/dev/uart/uart_tty.c             |  40 ++++++++
- 11 files changed, 258 insertions(+), 7 deletions(-)
+ 11 files changed, 263 insertions(+), 7 deletions(-)
  create mode 100644 sys/arm/broadcom/bcm2835/rp1_uart.c
 
 diff --git a/sys/arm/broadcom/bcm2835/rp1_clk.c b/sys/arm/broadcom/bcm2835/rp1_clk.c
@@ -115,10 +115,10 @@ index f501fdb3..c1a7e369 100644
  
 diff --git a/sys/arm/broadcom/bcm2835/rp1_uart.c b/sys/arm/broadcom/bcm2835/rp1_uart.c
 new file mode 100644
-index 00000000..d0a6a24a
+index 00000000..49d1a405
 --- /dev/null
 +++ b/sys/arm/broadcom/bcm2835/rp1_uart.c
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,145 @@
 +/*
 + * Copyright (c) 2026 Simon Peter
 + *
@@ -204,13 +204,18 @@ index 00000000..d0a6a24a
 +	device_t clkdev;
 +	phandle_t node;
 +	pcell_t cells[2];
++	ssize_t len;
 +	uint64_t freq;
 +	int error;
 +
-+	/* "uartclk" is the first of the two clocks; the bus clock runs. */
++	/*
++	 * "uartclk" is the first of the two clocks; the bus clock runs.
++	 * OF_getencprop() returns the length of the whole property, which
++	 * holds both, so anything shorter than one entry is the error.
++	 */
 +	node = ofw_bus_get_node(dev);
-+	if (OF_getencprop(node, "clocks", cells, sizeof(cells)) !=
-+	    (ssize_t)sizeof(cells)) {
++	len = OF_getencprop(node, "clocks", cells, sizeof(cells));
++	if (len < (ssize_t)sizeof(cells)) {
 +		device_printf(dev, "no uartclk\n");
 +		return (ENXIO);
 +	}
