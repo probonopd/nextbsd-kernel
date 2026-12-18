@@ -23,6 +23,10 @@ before, fdt_pinctrl_configure() skipped them without a word and the pins
 stayed plain GPIO inputs.
 dev.gpio.N.pinmux shows every RP1 pin's FUNCSEL, CTRL and PADS register,
 since gpioctl only shows a pin's GPIO view.
+The late console is set up before UART_ATTACH(), in the order an early
+console gets: set up after it, the PL011 init masked every interrupt again
+and the UART received nothing.
+
 uart_tty_intr() now clears the receive error flags for every character:
 carried over, one bad byte, such as the break a console UART sees before
 its pins are muxed, marked the rest of the batch bad, and with IGNPAR all
@@ -46,11 +50,11 @@ The generic FDT front end honors the tunable too.
  sys/dev/uart/uart.h                 |   1 +
  sys/dev/uart/uart_bus.h             |   4 +
  sys/dev/uart/uart_bus_fdt.c         |  48 ++++++-
- sys/dev/uart/uart_core.c            |   5 +
+ sys/dev/uart/uart_core.c            |  10 ++
  sys/dev/uart/uart_cpu_fdt.h         |   2 +
  sys/dev/uart/uart_dev_pl011.c       |   2 +-
  sys/dev/uart/uart_tty.c             |  49 ++++++-
- 12 files changed, 440 insertions(+), 15 deletions(-)
+ 12 files changed, 445 insertions(+), 15 deletions(-)
  create mode 100644 sys/arm/broadcom/bcm2835/rp1_uart.c
 
 diff --git a/sys/arm/broadcom/bcm2835/rp1_clk.c b/sys/arm/broadcom/bcm2835/rp1_clk.c
@@ -638,21 +642,26 @@ index 95763854..0dffe086 100644
  uart_fdt_get_clock(phandle_t node, pcell_t *cell)
  {
 diff --git a/sys/dev/uart/uart_core.c b/sys/dev/uart/uart_core.c
-index 0ee43f6d..19ea87f6 100644
+index 0ee43f6d..0be41429 100644
 --- a/sys/dev/uart/uart_core.c
 +++ b/sys/dev/uart/uart_core.c
-@@ -656,6 +656,11 @@ uart_bus_attach(device_t dev)
- 		printf("\n");
- 	}
+@@ -638,6 +638,16 @@ uart_bus_attach(device_t dev)
+ 	sc->sc_txbuf = malloc(sc->sc_txfifosz * sizeof(*sc->sc_txbuf),
+ 	    M_UART, M_WAITOK);
  
-+	/* An early console is already this device's sysdev. */
++	/*
++	 * An early console is already this device's sysdev. A late one is
++	 * set up here, before UART_ATTACH(), in the order an early console
++	 * gets: its init masks every interrupt (pl011), which after attach
++	 * would leave the UART without receive interrupts.
++	 */
 +	if (sc->sc_late_console != 0 &&
 +	    (sc->sc_sysdev != NULL || uart_tty_late_console(sc) != 0))
 +		sc->sc_late_console = 0;
 +
- 	if (sc->sc_sysdev != NULL) {
- 		if (sc->sc_sysdev->baudrate == 0) {
- 			if (UART_IOCTL(sc, UART_IOCTL_BAUD,
+ 	error = UART_ATTACH(sc);
+ 	if (error)
+ 		goto fail;
 diff --git a/sys/dev/uart/uart_cpu_fdt.h b/sys/dev/uart/uart_cpu_fdt.h
 index 52cfaa1c..92422c85 100644
 --- a/sys/dev/uart/uart_cpu_fdt.h
