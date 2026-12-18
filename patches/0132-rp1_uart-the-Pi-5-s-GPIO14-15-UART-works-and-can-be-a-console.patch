@@ -23,6 +23,11 @@ before, fdt_pinctrl_configure() skipped them without a word and the pins
 stayed plain GPIO inputs.
 dev.gpio.N.pinmux shows every RP1 pin's FUNCSEL, CTRL and PADS register,
 since gpioctl only shows a pin's GPIO view.
+uart_tty_intr() now clears the receive error flags for every character:
+carried over, one bad byte, such as the break a console UART sees before
+its pins are muxed, marked the rest of the batch bad, and with IGNPAR all
+of it was dropped.
+
 dev.uart.N.rp1_regs shows the uartclk generator's CTRL, DIV_INT and SEL
 and the PL011 control and status registers, to tell a clock that never
 started from a UART left disabled.
@@ -44,8 +49,8 @@ The generic FDT front end honors the tunable too.
  sys/dev/uart/uart_core.c            |   5 +
  sys/dev/uart/uart_cpu_fdt.h         |   2 +
  sys/dev/uart/uart_dev_pl011.c       |   2 +-
- sys/dev/uart/uart_tty.c             |  40 ++++++
- 12 files changed, 432 insertions(+), 14 deletions(-)
+ sys/dev/uart/uart_tty.c             |  49 ++++++-
+ 12 files changed, 440 insertions(+), 15 deletions(-)
  create mode 100644 sys/arm/broadcom/bcm2835/rp1_uart.c
 
 diff --git a/sys/arm/broadcom/bcm2835/rp1_clk.c b/sys/arm/broadcom/bcm2835/rp1_clk.c
@@ -674,10 +679,33 @@ index ae3c4d32..247a80cd 100644
  	uart_pl011_methods,
  	sizeof(struct uart_pl011_softc),
 diff --git a/sys/dev/uart/uart_tty.c b/sys/dev/uart/uart_tty.c
-index 7f0f730b..fdabc59f 100644
+index 7f0f730b..d87d24f3 100644
 --- a/sys/dev/uart/uart_tty.c
 +++ b/sys/dev/uart/uart_tty.c
-@@ -416,6 +416,42 @@ static struct ttydevsw uart_tty_class = {
+@@ -320,7 +320,7 @@ uart_tty_intr(void *arg)
+ {
+ 	struct uart_softc *sc = arg;
+ 	struct tty *tp;
+-	int c, err = 0, pend, sig, xc;
++	int c, err, pend, sig, xc;
+ 
+ 	if (sc->sc_leaving)
+ 		return;
+@@ -336,6 +336,13 @@ uart_tty_intr(void *arg)
+ 		while (!uart_rx_empty(sc) && !sc->sc_isquelch) {
+ 			xc = uart_rx_peek(sc);
+ 			c = xc & 0xff;
++			/*
++			 * Per character: carried over, one bad byte (such as
++			 * the break a console UART sees before its pins are
++			 * muxed) marks every later byte of the batch bad, and
++			 * with IGNPAR all of them are dropped.
++			 */
++			err = 0;
+ 			if (xc & UART_STAT_FRAMERR)
+ 				err |= TRE_FRAMING;
+ 			if (xc & UART_STAT_OVERRUN)
+@@ -416,6 +423,42 @@ static struct ttydevsw uart_tty_class = {
  	.tsw_busy	= uart_tty_busy,
  };
  
@@ -720,7 +748,7 @@ index 7f0f730b..fdabc59f 100644
  int
  uart_tty_attach(struct uart_softc *sc)
  {
-@@ -430,6 +466,10 @@ uart_tty_attach(struct uart_softc *sc)
+@@ -430,6 +473,10 @@ uart_tty_attach(struct uart_softc *sc)
  		sprintf(((struct consdev *)sc->sc_sysdev->cookie)->cn_name,
  		    "ttyu%r", unit);
  		tty_init_console(tp, sc->sc_sysdev->baudrate);
