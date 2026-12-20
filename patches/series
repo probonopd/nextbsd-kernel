@@ -123,3 +123,6 @@
 0130-NextBSD-rp1_pwm-start-the-fan-quietly-at-boot.patch
 0131-NextBSD-uart-a-bad-received-byte-no-longer-spoils-the-rest-of-its-batch.patch
 0132-NextBSD-rp1_uart-the-Pi-5-s-GPIO14-15-UART-works-and-can-be-a-console.patch
+0134-NextBSD-sdio-function-drivers-get-SDIO-card-interrupts.patch
+0133-NextBSD-sdda-enable-the-SD-card-write-cache-and-flush-it.patch
+0134-NextBSD-sdda-SD-command-queueing-for-A2-cards.patch
