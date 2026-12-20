@@ -121,4 +121,6 @@
 0128-NextBSD-bcm2712_pinctrl-the-C0-stepping-of-the-Pi-5-gets-its-SDIO-pins.patch
 0129-NextBSD-rp1_pwm-give-the-fan-pin-to-the-PWM-after-the-RP1-pin-controller-is-up.patch
 0130-NextBSD-rp1_pwm-start-the-fan-quietly-at-boot.patch
+0133-NextBSD-bcm2835_sdhci-read-SDIO-data-with-PIO-when-t.patch
+0134-NextBSD-bcm2835_sdhci-leave-the-data-interrupts-of-a.patch
 0137-NextBSD-bcm2835_sdhost-Pi-3-and-Zero-2-W-read-the-SD-card-correctly.patch
