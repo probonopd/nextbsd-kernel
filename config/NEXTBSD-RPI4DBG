@@ -1,0 +1,11 @@
+# Temporary bring-up kernel: NEXTBSD with an early console on the Pi 4 PL011
+# (UART0 at 0xfe201000, GPIO 14/15 with dtoverlay=disable-bt). Not for merge.
+include NEXTBSD
+
+ident		NEXTBSD-RPI4DBG
+
+options 	SOCDEV_PA=0xfe201000
+options 	EARLY_PRINTF=pl011
+options 	VERBOSE_SYSINIT=1
+
+env		"rpi4dbg.env"

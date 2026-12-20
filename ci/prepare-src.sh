@@ -157,6 +157,7 @@ if [ "$TARGET" = arm64 ]; then
 	# appended to the copied NEXTBSD below).
 	cp "$REPO/config/NEXTBSD-RPI5" "$SRC/sys/arm64/conf/"
 	cp "$REPO/config/rpi5.env" "$SRC/sys/arm64/conf/"
+	cp "$REPO/config/NEXTBSD-RPI4DBG" "$REPO/config/rpi4dbg.env" "$SRC/sys/arm64/conf/"
 fi
 # DTrace's userland provider (pid, USDT). `device fasttrap` only exists on
 # amd64 (patch 0070; FreeBSD has no arm64 fasttrap), and config(8) fails on a
