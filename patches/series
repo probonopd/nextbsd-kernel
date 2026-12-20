@@ -123,3 +123,4 @@
 0130-NextBSD-rp1_pwm-start-the-fan-quietly-at-boot.patch
 0131-NextBSD-raspberrypi_gpio-read-the-firmware-GPIOs-the-right-way-round.patch
 0132-NextBSD-uart_pl011-attach-the-Bluetooth-controller-of-the-Pi-3-and-Pi-4.patch
+0133-NextBSD-bcm2835_sdhci-start-the-controller-clock-the-firmware-left-off.patch
