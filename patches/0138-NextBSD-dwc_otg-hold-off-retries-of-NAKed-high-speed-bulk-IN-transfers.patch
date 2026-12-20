@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:01:18 +0100
+Subject: [PATCH] NextBSD: dwc_otg: hold off retries of NAKed high speed bulk
+ IN transfers
+
+An idle USB network adapter keeps a bulk IN transfer pending on the OTG
+controller of the Raspberry Pi 2, 3 and Zero 2 W. The device NAKs it, and the
+driver asked again every 125us microframe, with the SOF interrupt kept on for
+as long as the transfer was queued: about 14000 interrupts per second on an
+idle desktop, a large share of a Cortex-A53 core.
+
+Wait 8 microframes (1ms) after a NAK of a plain high speed bulk IN transfer
+before asking again, and wake the poll from a callout instead of the SOF
+interrupt, so such a transfer no longer keeps the SOF interrupt on. The
+periodic 10ms timer no longer keeps the SOF interrupt on either, it only
+needs one frame boundary to schedule interrupt endpoints. Receive latency
+of an idle adapter grows by up to 1ms; a busy one is unaffected because
+transfers that complete are not held off. hw.usb.dwc_otg.nak_holdoff sets
+the number of microframes, 0 restores the old behavior.
+---
+ sys/dev/usb/controller/dwc_otg.c | 111 +++++++++++++++++++++++++++++--
+ sys/dev/usb/controller/dwc_otg.h |   1 +
+ 2 files changed, 107 insertions(+), 5 deletions(-)
+
+diff --git a/sys/dev/usb/controller/dwc_otg.c b/sys/dev/usb/controller/dwc_otg.c
+index 6c44eeb..6d52246 100644
+--- a/sys/dev/usb/controller/dwc_otg.c
++++ b/sys/dev/usb/controller/dwc_otg.c
+@@ -63,6 +63,7 @@
+ #include <sys/sx.h>
+ #include <sys/unistd.h>
+ #include <sys/callout.h>
++#include <sys/time.h>
+ #include <sys/malloc.h>
+ #include <sys/priv.h>
+ #include <sys/rman.h>
+@@ -110,6 +111,18 @@ static SYSCTL_NODE(_hw_usb, OID_AUTO, dwc_otg, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
+ SYSCTL_INT(_hw_usb_dwc_otg, OID_AUTO, phy_type, CTLFLAG_RDTUN,
+     &dwc_otg_phy_type, 0, "DWC OTG PHY TYPE - 0/1/2/3 - ULPI/HSIC/INTERNAL/UTMI+");
+ 
++/*
++ * A NAKed high speed bulk IN transfer (an idle network adapter's receive
++ * endpoint) used to be retried every 125us microframe, costing a SOF
++ * interrupt plus a channel interrupt per microframe, thousands of
++ * interrupts per second on an idle machine. Wait this many microframes
++ * after a NAK before asking again; 0 selects the old behavior.
++ */
++static int dwc_otg_nak_holdoff = 8;
++SYSCTL_INT(_hw_usb_dwc_otg, OID_AUTO, nak_holdoff, CTLFLAG_RWTUN,
++    &dwc_otg_nak_holdoff, 0,
++    "Microframes to wait before retrying a NAKed HS bulk IN, 0 = every one");
++
+ #ifdef USB_DEBUG
+ static int dwc_otg_debug = 0;
+ 
+@@ -139,6 +152,7 @@ static void dwc_otg_do_poll(struct usb_bus *);
+ static void dwc_otg_standard_done(struct usb_xfer *);
+ static void dwc_otg_root_intr(struct dwc_otg_softc *);
+ static void dwc_otg_interrupt_poll_locked(struct dwc_otg_softc *);
++static void dwc_otg_nak_timer(void *);
+ 
+ /*
+  * Here is a configuration that the chip supports.
+@@ -571,6 +585,55 @@ dwc_otg_enable_sof_irq(struct dwc_otg_softc *sc)
+ 	DWC_OTG_WRITE_4(sc, DOTG_GINTMSK, sc->sc_irq_mask);
+ }
+ 
++/*
++ * Like dwc_otg_enable_sof_irq(), but without claiming that a transfer
++ * needs the SOF interrupt: the schedule update turns it off again at the
++ * first frame boundary unless a transfer asks for it there. Used by the
++ * periodic timer, so an idle bus sees a short burst of SOF interrupts
++ * every 10ms instead of a continuous stream.
++ */
++static void
++dwc_otg_kick_sof_irq(struct dwc_otg_softc *sc)
++{
++	if (sc->sc_flags.status_device_mode != 0)
++		return;
++	if ((sc->sc_irq_mask & GINTMSK_SOFMSK) != 0)
++		return;
++	sc->sc_irq_mask |= GINTMSK_SOFMSK;
++	DWC_OTG_WRITE_4(sc, DOTG_GINTMSK, sc->sc_irq_mask);
++}
++
++/*
++ * Only a plain high speed bulk IN transfer is held off after a NAK:
++ * split transactions are paced by the transaction translator slots,
++ * and at full speed a frame lasts 1ms already. OUT and control NAKs
++ * are rare and a delay there would cost throughput.
++ */
++static uint8_t
++dwc_otg_host_nak_holdoff_ok(struct dwc_otg_softc *sc, struct dwc_otg_td *td)
++{
++	return (dwc_otg_nak_holdoff > 0 && dwc_otg_nak_holdoff < 128 &&
++	    td->ep_type == UE_BULK && td->hcsplt == 0 &&
++	    (td->hcchar & HCCHAR_EPDIR_IN) != 0 &&
++	    sc->sc_flags.status_high_speed != 0);
++}
++
++/*
++ * Wake the controller poll once the NAK holdoff is over. This replaces
++ * the SOF interrupt as the clock for retries, so the hardware does not
++ * have to interrupt every microframe while a receive endpoint is idle.
++ * The caller holds the bus spin lock. An armed timer is left alone, or
++ * a steady stream of polls would keep pushing the expiry out.
++ */
++static void
++dwc_otg_nak_timer_arm(struct dwc_otg_softc *sc)
++{
++	if (callout_pending(&sc->sc_nak_timer))
++		return;
++	callout_reset_sbt(&sc->sc_nak_timer, SBT_1MS, SBT_1MS / 4,
++	    &dwc_otg_nak_timer, sc, 0);
++}
++
+ static void
+ dwc_otg_resume_irq(struct dwc_otg_softc *sc)
+ {
+@@ -1231,9 +1294,15 @@ dwc_otg_host_rate_check(struct dwc_otg_softc *sc, struct dwc_otg_td *td)
+ 		td->tt_scheduled = 0;
+ 		return (0);
+ 	} else if (td->did_nak != 0) {
+-		/* check if we should pause sending queries for 125us */
+-		if (td->tmr_res == frame_num) {
+-			/* wait a bit */
++		if (dwc_otg_host_nak_holdoff_ok(sc, td)) {
++			/* uint8_t arithmetic, like tmr_res itself */
++			if ((uint8_t)(frame_num - td->tmr_res) <
++			    dwc_otg_nak_holdoff) {
++				dwc_otg_nak_timer_arm(sc);
++				goto busy;
++			}
++		} else if (td->tmr_res == frame_num) {
++			/* pause sending queries for 125us */
+ 			dwc_otg_enable_sof_irq(sc);
+ 			goto busy;
+ 		}
+@@ -2438,7 +2507,7 @@ dwc_otg_timer(void *_sc)
+ 	sc->sc_tmr_val++;
+ 
+ 	/* enable SOF interrupt, which will poll jobs */
+-	dwc_otg_enable_sof_irq(sc);
++	dwc_otg_kick_sof_irq(sc);
+ 
+ 	USB_BUS_SPIN_UNLOCK(&sc->sc_bus);
+ 
+@@ -2613,7 +2682,11 @@ dwc_otg_update_host_transfer_schedule_locked(struct dwc_otg_softc *sc)
+ 				continue;
+ 			}
+ 
+-			sc->sc_needsof = 1;
++			/* a held off bulk IN is woken by sc_nak_timer */
++			if (td->did_nak == 0 ||
++			    !dwc_otg_host_nak_holdoff_ok(sc, td)) {
++				sc->sc_needsof = 1;
++			}
+ 
+ 			if (td->hcsplt == 0 || td->tt_scheduled != 0)
+ 				continue;
+@@ -2813,6 +2886,31 @@ repeat:
+ 	}
+ }
+ 
++static void
++dwc_otg_nak_timer(void *_sc)
++{
++	struct dwc_otg_softc *sc = _sc;
++
++	/*
++	 * Does what the interrupt thread does for a channel interrupt.
++	 * The callout has no lock of its own because it is armed from
++	 * the interrupt filter, which only holds the spin lock.
++	 */
++	USB_BUS_LOCK(&sc->sc_bus);
++	USB_BUS_SPIN_LOCK(&sc->sc_bus);
++
++	dwc_otg_interrupt_poll_locked(sc);
++
++	if (sc->sc_xfer_complete != 0) {
++		sc->sc_xfer_complete = 0;
++
++		/* complete FIFOs, if any */
++		dwc_otg_interrupt_complete_locked(sc);
++	}
++	USB_BUS_SPIN_UNLOCK(&sc->sc_bus);
++	USB_BUS_UNLOCK(&sc->sc_bus);
++}
++
+ static void
+ dwc_otg_vbus_interrupt(struct dwc_otg_softc *sc, uint8_t is_on)
+ {
+@@ -3862,6 +3960,8 @@ dwc_otg_init(struct dwc_otg_softc *sc)
+ 
+ 	device_set_ivars(sc->sc_bus.bdev, &sc->sc_bus);
+ 
++	callout_init(&sc->sc_nak_timer, 1);
++
+ 	err = bus_setup_intr(sc->sc_bus.parent, sc->sc_irq_res,
+ 	    INTR_TYPE_TTY | INTR_MPSAFE, &dwc_otg_filter_interrupt,
+ 	    &dwc_otg_interrupt, sc, &sc->sc_intr_hdl);
+@@ -4099,6 +4199,7 @@ dwc_otg_uninit(struct dwc_otg_softc *sc)
+ 	USB_BUS_UNLOCK(&sc->sc_bus);
+ 
+ 	usb_callout_drain(&sc->sc_timer);
++	callout_drain(&sc->sc_nak_timer);
+ }
+ 
+ static void
+diff --git a/sys/dev/usb/controller/dwc_otg.h b/sys/dev/usb/controller/dwc_otg.h
+index fe0aef6..4faef38 100644
+--- a/sys/dev/usb/controller/dwc_otg.h
++++ b/sys/dev/usb/controller/dwc_otg.h
+@@ -165,6 +165,7 @@ struct dwc_otg_softc {
+ 	struct dwc_otg_profile sc_hw_ep_profile[DWC_OTG_MAX_ENDPOINTS];
+ 	struct dwc_otg_tt_info sc_tt_info[DWC_OTG_MAX_DEVICES];
+ 	struct usb_callout sc_timer;
++	struct callout sc_nak_timer;
+ 
+ 	struct usb_device *sc_devices[DWC_OTG_MAX_DEVICES];
+ 	struct resource *sc_io_res;
+-- 
+2.47.3
+
