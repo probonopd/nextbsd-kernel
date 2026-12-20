@@ -16,15 +16,15 @@ BIO_DELETE), so a device that keeps swapped-out data in memory could never
 give a page back. swapon_path() takes an optional callback that
 swp_pager_freeswapspace() calls for every freed range.
 ---
- sys/vm/swap_pager.c | 57 +++++++++++++++++++++++++++++++++++++++++++++++++++++++---
- sys/vm/swap_pager.h |  8 +++++++-
+ sys/vm/swap_pager.c | 60 ++++++++++++++++++++++++++++++++++++++++++---
+ sys/vm/swap_pager.h |  5 ++++
  2 files changed, 62 insertions(+), 3 deletions(-)
 
 diff --git a/sys/vm/swap_pager.c b/sys/vm/swap_pager.c
-index 834c757aa..d0671e531 100644
+index 28abcc8..69707e6 100644
 --- a/sys/vm/swap_pager.c
 +++ b/sys/vm/swap_pager.c
-@@ -1036,6 +1036,10 @@ swp_pager_freeswapspace(const struct page_range *range)
+@@ -1408,6 +1408,10 @@ swp_pager_freeswapspace(const struct page_range *range)
  				    npages);
  				swap_pager_avail += npages;
  				swp_sizecheck();
@@ -35,7 +35,7 @@ index 834c757aa..d0671e531 100644
  			}
  			mtx_unlock(&sw_dev_mtx);
  			return;
-@@ -2642,8 +2646,17 @@ struct swapon_args {
+@@ -3021,8 +3025,17 @@ struct swapon_args {
  };
  #endif
  
@@ -55,7 +55,7 @@ index 834c757aa..d0671e531 100644
  {
  	struct vattr attr;
  	struct vnode *vp;
-@@ -2655,6 +2668,8 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
+@@ -3034,6 +3047,8 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
  		return (error);
  
  	sx_xlock(&swdev_syscall_lock);
@@ -64,7 +64,7 @@ index 834c757aa..d0671e531 100644
  
  	/*
  	 * Swap metadata may not fit in the KVM if we have physical
-@@ -2666,7 +2681,7 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
+@@ -3045,7 +3060,7 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
  	}
  
  	NDINIT(&nd, LOOKUP, ISOPEN | FOLLOW | LOCKLEAF | AUDITVNODE1,
@@ -73,7 +73,7 @@ index 834c757aa..d0671e531 100644
  	error = namei(&nd);
  	if (error)
  		goto done;
-@@ -2691,10 +2706,35 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
+@@ -3076,10 +3091,35 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
  	else
  		VOP_UNLOCK(vp);
  done:
@@ -109,7 +109,7 @@ index 834c757aa..d0671e531 100644
  /*
   * Check that the total amount of swap currently configured does not
   * exceed half the theoretical maximum.  If it does, print a warning
-@@ -2742,6 +2782,8 @@ swaponsomething(struct vnode *vp, void *id, u_long nblks,
+@@ -3131,6 +3171,8 @@ swaponsomething(struct vnode *vp, void *id, u_long nblks,
  	sp->sw_strategy = strategy;
  	sp->sw_close = close;
  	sp->sw_flags = flags;
@@ -118,7 +118,7 @@ index 834c757aa..d0671e531 100644
  
  	/*
  	 * Do not free the first blocks in order to avoid overwriting
-@@ -2826,6 +2868,18 @@ kern_swapoff(struct thread *td, const char *name, enum uio_seg name_seg,
+@@ -3219,6 +3261,18 @@ done:
  }
  
  
@@ -138,10 +138,10 @@ index 834c757aa..d0671e531 100644
  int
  freebsd13_swapoff(struct thread *td, struct freebsd13_swapoff_args *uap)
 diff --git a/sys/vm/swap_pager.h b/sys/vm/swap_pager.h
-index da1457762..ad355365c 100644
+index 9d02837..4959b12 100644
 --- a/sys/vm/swap_pager.h
 +++ b/sys/vm/swap_pager.h
-@@ -44,6 +44,7 @@ struct swdevt;
+@@ -45,6 +45,7 @@ struct swdevt;
  struct thread;
  typedef void sw_strategy_t(struct buf *, struct swdevt *);
  typedef void sw_close_t(struct thread *, struct swdevt *);
@@ -149,7 +149,7 @@ index da1457762..ad355365c 100644
  
  /*
   * Swap device table
-@@ -61,6 +62,8 @@ struct swdevt {
+@@ -62,6 +63,8 @@ struct swdevt {
  	TAILQ_ENTRY(swdevt)	sw_list;
  	sw_strategy_t		*sw_strategy;
  	sw_close_t		*sw_close;
@@ -158,12 +158,14 @@ index da1457762..ad355365c 100644
  };
  
  #define	SW_UNMAPPED	0x01
-@@ -86,6 +89,8 @@ int swap_pager_reserve(vm_object_t, vm_pindex_t, vm_pindex_t);
- void swap_pager_status(int *total, int *used);
+@@ -89,6 +92,8 @@ void swap_pager_status(int *total, int *used);
  u_long swap_pager_swapped_pages(vm_object_t object);
  void swapoff_all(void);
+ int swap_pager_set_watermarks(int lowat, int hiwat);
 +int swapon_path(const char *path, sw_free_t *freefn, void *arg);
 +int swapoff_path(const char *path, bool force);
  bool swap_pager_init_object(vm_object_t object, void *handle,
      struct ucred *cred, vm_ooffset_t size, vm_ooffset_t offset);
- #endif				/* _KERNEL */
+ 
+-- 
+2.54.0
