@@ -124,3 +124,5 @@
 0131-NextBSD-raspberrypi_gpio-read-the-firmware-GPIOs-the-right-way-round.patch
 0132-NextBSD-uart_pl011-attach-the-Bluetooth-controller-of-the-Pi-3-and-Pi-4.patch
 0133-NextBSD-bcm2835_sdhci-start-the-controller-clock-the-firmware-left-off.patch
+0134-NextBSD-bcm2835_sdhci-read-SDIO-data-with-PIO-when-t.patch
+0135-NextBSD-bcm2835_sdhci-leave-the-data-interrupts-of-a.patch
