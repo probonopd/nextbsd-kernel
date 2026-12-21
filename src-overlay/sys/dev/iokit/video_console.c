@@ -33,10 +33,10 @@
  *   kPETextScreen             stop the spinner, text on; vt(4) redraws the
  *                             whole screen (PE_console_text_generation())
  *   kPEReleaseScreen          a display server owns the screen: stop the
- *                             spinner and paint its square with the
- *                             background (xnu's save-under), keep the rest,
- *                             text stays off. Ignored once text owns the
- *                             screen.
+ *                             spinner and paint the whole screen with the
+ *                             background, cube included (xnu restores only
+ *                             the spinner's save-under), text stays off.
+ *                             Ignored once text owns the screen.
  *   kPEBaseAddressChange      swap the framebuffer under the spinner's lock;
  *                             never clear. Unlike xnu, the geometry is taken
  *                             from the new record too: a NextBSD fbdev
@@ -492,42 +492,43 @@ vc_progress_task(void *arg __unused)
 }
 
 /*
- * Paint the spinner square with the background, xnu restoring its
- * save-under when the spinner stops for kPEReleaseScreen: the display
- * server gets the background and the cube, never a frozen spinner frame.
+ * Paint the whole screen with the background when the spinner stops for
+ * kPEReleaseScreen: the cube goes with the spinner, so the display server
+ * starts from (and copies, for -background none) a plain background, and
+ * the console framebuffer holds no splash that could show again when the
+ * display server gives the screen back at shutdown. The fill runs unlocked,
+ * like vc_paint_boot_graphics(); the flush reference keeps vc_forget_fb()
+ * from letting the driver free the framebuffer under it.
  */
 static void
-vc_progress_erase(void)
+vc_erase_boot_graphics(void)
 {
 	struct fb_info *fb;
 	pe_fb_flush_t *flush;
-	struct vc_geom g;
-	u_int x, y;
+	struct vc_fmt f;
+	uint32_t bg;
 
 	fb = NULL;
 	flush = NULL;
-	bzero(&g, sizeof(g));
+	bzero(&f, sizeof(f));
+	bg = 0;
 	VC_LOCK();
 	if (vc_fb != NULL && !vc_panicked &&
-	    (vc_fb->fb_flags & FB_FLAG_NOWRITE) == 0 &&
-	    vc_geom_cur.sx + vc_geom_cur.sd <= (u_int)vc_fb->fb_width &&
-	    vc_geom_cur.sy + vc_geom_cur.sd <= (u_int)vc_fb->fb_height) {
+	    (vc_fb->fb_flags & FB_FLAG_NOWRITE) == 0) {
 		fb = vc_fb;
-		g = vc_geom_cur;
-		for (y = 0; y < g.sd; y++)
-			for (x = 0; x < g.sd; x++)
-				vc_put(fb, &vc_fmt_cur, g.sx + x, g.sy + y,
-				    vc_lut[0]);
-		if (vc_flush_fb == fb && vc_flush != NULL) {
+		f = vc_fmt_cur;
+		bg = vc_lut[0];
+		if (vc_flush_fb == fb)
 			flush = vc_flush;
-			atomic_add_int(&vc_flush_busy, 1);
-		}
+		atomic_add_int(&vc_flush_busy, 1);
 	}
 	VC_UNLOCK();
-	if (flush != NULL) {
-		flush(fb, g.sx, g.sy, g.sd, g.sd);
-		atomic_subtract_rel_int(&vc_flush_busy, 1);
-	}
+	if (fb == NULL)
+		return;
+	vc_fill(fb, &f, bg);
+	if (flush != NULL)
+		flush(fb, 0, 0, fb->fb_width, fb->fb_height);
+	atomic_subtract_rel_int(&vc_flush_busy, 1);
 }
 
 /* Start or stop the spinner (xnu's vc_progress_set()); no delay here. */
@@ -779,8 +780,11 @@ initialize_screen(PE_Video *info, unsigned int op)
 		gc_enable(false);
 		vc_progress_set(false, 0);
 		gc_pause_reset();
-		/* xnu restores the save-under: the spinner goes, the rest stays. */
-		vc_progress_erase();
+		/*
+		 * NextBSD: xnu restores only the spinner's save-under; here
+		 * the cube goes too (vc_erase_boot_graphics()).
+		 */
+		vc_erase_boot_graphics();
 		break;
 
 	case kPERefreshBootGraphics:
