@@ -144,3 +144,5 @@
 0169-NextBSD-allwinner-codecs-accept-set_sysclk.patch
 0170-NextBSD-vt_simplefb-skips-disabled-framebuffer-nodes.patch
 0171-NextBSD-awg-attaches-only-the-PHY-the-device-tree-na.patch
+0172-NextBSD-mmccam-mountroot-waits-for-a-card-being-prob.patch
+0173-NextBSD-mmccam-say-why-a-card-did-not-appear.patch
