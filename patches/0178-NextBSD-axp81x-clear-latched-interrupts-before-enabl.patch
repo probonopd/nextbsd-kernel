@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:59:51 +0100
+Subject: [PATCH 178/188] NextBSD: axp81x: clear latched interrupts before
+ enabling them
+
+A power key press that turned the board on can stay latched in the PMIC.
+The handler then sees it as a new press and powers the system off.
+---
+ sys/arm/allwinner/axp81x.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/sys/arm/allwinner/axp81x.c b/sys/arm/allwinner/axp81x.c
+index c505a05c..9a482986 100644
+--- a/sys/arm/allwinner/axp81x.c
++++ b/sys/arm/allwinner/axp81x.c
+@@ -1081,6 +1081,11 @@ axp8xx_sysctl(SYSCTL_HANDLER_ARGS)
+ 	return sysctl_handle_opaque(oidp, &val, sizeof(val), req);
+ }
+ 
++static const uint8_t axp8xx_irqstat[] = {
++	AXP_IRQSTAT1, AXP_IRQSTAT2, AXP_IRQSTAT3,
++	AXP_IRQSTAT4, AXP_IRQSTAT5, AXP_IRQSTAT6
++};
++
+ static void
+ axp8xx_intr(void *arg)
+ {
+@@ -1515,6 +1520,19 @@ axp8xx_attach(device_t dev)
+ 	sc->sensors = axp8xx_common_sensors;
+ 	sc->nsensors = nitems(axp8xx_common_sensors);
+ 
++	/*
++	 * Status bits latch while their interrupt is off, including the press
++	 * of the power key that turned the board on. Left set, that press
++	 * would shut the system down again as soon as the handler runs.
++	 */
++	for (i = 0; i < nitems(axp8xx_irqstat); i++) {
++		error = axp8xx_write(dev, axp8xx_irqstat[i], 0xff);
++		if (error != 0) {
++			device_printf(dev, "cannot clear interrupt status\n");
++			return (error);
++		}
++	}
++
+ 	sc->regs = malloc(sizeof(struct axp8xx_reg_sc *) * sc->nregs,
+ 	    M_AXP8XX_REG, M_WAITOK | M_ZERO);
+ 
