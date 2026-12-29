@@ -139,3 +139,6 @@
 0164-NextBSD-axp81x-keep-voltages-that-are-in-range.patch
 0165-NextBSD-axp81x-let-the-interrupt-handler-sleep.patch
 0166-NextBSD-axp81x-do-not-read-past-the-regulator-table.patch
+0167-NextBSD-audio_soc-read-the-dai-link-node-of-a-sound-.patch
+0168-NextBSD-audio_soc-honor-the-format-property.patch
+0169-NextBSD-allwinner-codecs-accept-set_sysclk.patch
