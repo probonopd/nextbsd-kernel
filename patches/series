@@ -149,3 +149,4 @@
 0174-NextBSD-A64-timer-workaround-for-the-Linux-property.patch
 0175-NextBSD-vt_simplefb-gives-the-boot-splash-its-frameb.patch
 0176-NextBSD-a-display-server-can-take-the-screen-without-DRM.patch
+0177-NextBSD-aw_r_intc-drives-the-NMI-for-three-cell-tree.patch
