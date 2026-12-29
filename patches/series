@@ -156,3 +156,4 @@
 0181-NextBSD-cpufreq_dt-back-out-with-the-saved-voltage-a.patch
 0182-NextBSD-axp81x-leave-the-second-phase-of-a-combined-.patch
 0183-NextBSD-simplefb-holds-the-rails-and-clocks-of-the-f.patch
+0184-NextBSD-ccu_a64-module-clocks-for-I2S0-and-I2S1.patch
