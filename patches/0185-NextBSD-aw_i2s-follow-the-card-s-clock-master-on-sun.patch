@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:00:05 +0100
+Subject: [PATCH 185/188] NextBSD: aw_i2s: follow the card's clock master on
+ sun8i controllers
+
+BCLK and LRCK are outputs after reset and the driver never touched the two
+bits, so a card naming the codec as clock master had both sides driving
+the pins. Set them only when the controller is the master.
+---
+ sys/arm/allwinner/aw_i2s.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/sys/arm/allwinner/aw_i2s.c b/sys/arm/allwinner/aw_i2s.c
+index 31c6d985..3078cc81 100644
+--- a/sys/arm/allwinner/aw_i2s.c
++++ b/sys/arm/allwinner/aw_i2s.c
+@@ -473,6 +473,15 @@ aw_i2s_dai_init(device_t dev, uint32_t format)
+ 			return EINVAL;
+ 		}
+ 
++		/*
++		 * A device on the pins sees BCLK and LRCK only when the
++		 * controller drives them as clock master.
++		 */
++		ctl &= ~(DA_CTL_BCLK_OUT | DA_CLK_LRCK_OUT);
++		if (AUDIO_DAI_FORMAT_CLOCK(format) == AUDIO_DAI_CLOCK_CBM_CFM) {
++			ctl |= DA_CTL_BCLK_OUT | DA_CLK_LRCK_OUT;
++		}
++
+ 		chsel = I2S_READ(sc, sc->cfg->txchsel);
+ 		chsel &= ~DA_CHSEL_OFFSET_MASK;
+ 		chsel |= DA_CHSEL_OFFSET(offset);

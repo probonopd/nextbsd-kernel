@@ -157,3 +157,4 @@
 0182-NextBSD-axp81x-leave-the-second-phase-of-a-combined-.patch
 0183-NextBSD-simplefb-holds-the-rails-and-clocks-of-the-f.patch
 0184-NextBSD-ccu_a64-module-clocks-for-I2S0-and-I2S1.patch
+0185-NextBSD-aw_i2s-follow-the-card-s-clock-master-on-sun.patch
