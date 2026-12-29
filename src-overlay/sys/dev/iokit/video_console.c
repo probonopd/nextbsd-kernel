@@ -21,27 +21,43 @@
  *   kPEGraphicsMode/TextMode  boot mode (PE_init_console(), at cninit)
  *   kPEAcquireScreen          graphics boot: paint the whole splash from the
  *                             kernel's own copy, start the spinner with no
- *                             delay, text off. vt_fb_init() sends it for the
- *                             boot framebuffer (PE_boot_console_fb()), in
- *                             place of its blank: the first kernel paint is
- *                             the splash, never a black screen.
+ *                             delay, text off. The boot framebuffer's driver
+ *                             sends it (PE_boot_console_fb()) before vt(4)
+ *                             sees the framebuffer, and vt(4) does not
+ *                             clear it: the first kernel paint is the
+ *                             splash, never a black screen (#1067).
  *   kPEDisableScreen/Enable   pause/resume the spinner around a framebuffer
  *                             change; the screen stays owned. They nest.
  *                             Disable with a framebuffer also forgets it
  *                             (and its flush) if it is the console's, so
- *                             its driver may free it (vt_deallocate()).
+ *                             its driver may free it
+ *                             (PE_console_fb_departing()).
  *   kPETextScreen             stop the spinner, text on; vt(4) redraws the
  *                             whole screen (PE_console_text_generation())
  *   kPEReleaseScreen          a display server owns the screen: stop the
- *                             spinner and paint its square with the
- *                             background (xnu's save-under), keep the rest,
- *                             text stays off. Ignored once text owns the
- *                             screen.
- *   kPEBaseAddressChange      swap the framebuffer under the spinner's lock;
- *                             never clear. Unlike xnu, the geometry is taken
- *                             from the new record too: a NextBSD fbdev
- *                             buffer need not match the firmware mode.
- *   kPERefreshBootGraphics    repaint background, logo and spinner frame
+ *                             spinner and keep every pixel, as xnu does;
+ *                             text goes off, on a text boot too, and stays
+ *                             off until the server gives the screen back.
+ *                             A released spinner never restarts
+ *                             (nextbsd/nextbsd#1065).
+ *   kPEAcquireScreen (again)  the display server gave the screen back
+ *                             (closed its framebuffer, or died): text comes
+ *                             back and vt(4) redraws it whole, as xnu's
+ *                             IOFramebuffer close() re-acquires the console
+ *                             (nextbsd/nextbsd#1073). While a server owns
+ *                             the screen, kPETextScreen is ignored: no text
+ *                             console draws under it.
+ *   kPEBaseAddressChange      swap the framebuffer under the spinner's lock
+ *                             and keep the geometry, as xnu does; never
+ *                             clear. A record of another size or pixel
+ *                             format is not adopted yet: the console
+ *                             forgets the old one and takes the new one at
+ *                             the kPEEnableScreen that closes the
+ *                             Disable/Enable pair, which is how a new
+ *                             geometry arrives.
+ *   kPERefreshBootGraphics    repaint background, logo and, once it is
+ *                             turning, the spinner frame, every time; the
+ *                             sender asks only when the pixels may differ
  *
  * Splash. Background, the NextBSD cube and the spinner, laid out as
  * <sys/nbsd_boot_video.h> specifies, so it is pixel-identical to what the
@@ -83,12 +99,298 @@
 #include <sys/sysctl.h>
 #include <sys/nbsd_boot_video.h>
 #include <sys/pexpert.h>
+#include <sys/cons.h>
+#include <sys/kdb.h>
+#include <sys/terminal.h>
 
 #include <machine/atomic.h>
 #include <machine/cpu.h>
 
 #include <dev/iokit/video_console.h>
 #include <dev/iokit/bootsplash_data.h>
+
+/*
+ * gc_ops (E93, nextbsd/nextbsd#1076): the console's text renderer, see
+ * <dev/iokit/video_console.h>. Set once, by vt(4), before the first console
+ * output, and never cleared, so the calls read it without a lock.
+ */
+static const struct gc_ops *gc_ops_cur;
+static void *gc_softc;
+
+void
+gc_set_ops(const struct gc_ops *ops, void *softc)
+{
+	gc_softc = softc;
+	atomic_store_rel_ptr((volatile uintptr_t *)&gc_ops_cur,
+	    (uintptr_t)ops);
+}
+
+#define	GC_CALL(op, ...)	do {					\
+	const struct gc_ops *_o = gc_ops_cur;				\
+	if (_o != NULL && _o->op != NULL)				\
+		_o->op(gc_softc, ## __VA_ARGS__);			\
+} while (0)
+
+void
+gc_paint_char(const term_pos_t *p, term_char_t c)
+{
+	GC_CALL(gc_paint_char, p, c);
+}
+
+void
+gc_clear_rect(const term_rect_t *r, term_char_t c)
+{
+	GC_CALL(gc_clear_rect, r, c);
+}
+
+void
+gc_copy_rect(const term_rect_t *r, const term_pos_t *p)
+{
+	GC_CALL(gc_copy_rect, r, p);
+}
+
+void
+gc_update_cursor(const term_pos_t *p)
+{
+	GC_CALL(gc_update_cursor, p);
+}
+
+void
+gc_show_cursor(bool show)
+{
+	GC_CALL(gc_show_cursor, show);
+}
+
+void
+gc_lock(void)
+{
+	GC_CALL(gc_lock);
+}
+
+void
+gc_unlock(void)
+{
+	GC_CALL(gc_unlock);
+}
+
+void
+gc_update(bool now)
+{
+	GC_CALL(gc_update, now);
+}
+
+/*
+ * The console terminal (E93, nextbsd/nextbsd#1076), see
+ * <dev/iokit/video_console.h>. xnu's video console is the console: its
+ * terminal emulator writes through gc_ops into gc_buffer. Here the console
+ * terminal is this file's, teken is its emulator, and text goes through
+ * gc_ops to the renderer; the renderer's terminal class does the rest.
+ */
+static const struct vc_renderer *vc_renderer;
+
+static tc_bell_t	vcterm_bell;
+static tc_cursor_t	vcterm_cursor;
+static tc_putchar_t	vcterm_putchar;
+static tc_fill_t	vcterm_fill;
+static tc_copy_t	vcterm_copy;
+static tc_pre_input_t	vcterm_pre_input;
+static tc_post_input_t	vcterm_post_input;
+static tc_param_t	vcterm_param;
+static tc_done_t	vcterm_done;
+static tc_cnprobe_t	vcterm_cnprobe;
+static tc_cngetc_t	vcterm_cngetc;
+static tc_cngrab_t	vcterm_cngrab;
+static tc_cnungrab_t	vcterm_cnungrab;
+static tc_opened_t	vcterm_opened;
+static tc_ioctl_t	vcterm_ioctl;
+static tc_mmap_t	vcterm_mmap;
+
+static const struct terminal_class vc_termclass = {
+	.tc_bell	= vcterm_bell,
+	.tc_cursor	= vcterm_cursor,
+	.tc_putchar	= vcterm_putchar,
+	.tc_fill	= vcterm_fill,
+	.tc_copy	= vcterm_copy,
+	.tc_pre_input	= vcterm_pre_input,
+	.tc_post_input	= vcterm_post_input,
+	.tc_param	= vcterm_param,
+	.tc_done	= vcterm_done,
+	.tc_cnprobe	= vcterm_cnprobe,
+	.tc_cngetc	= vcterm_cngetc,
+	.tc_cngrab	= vcterm_cngrab,
+	.tc_cnungrab	= vcterm_cnungrab,
+	.tc_opened	= vcterm_opened,
+	.tc_ioctl	= vcterm_ioctl,
+	.tc_mmap	= vcterm_mmap,
+};
+
+/* The console. Its softc is the renderer's, set when it is probed. */
+TERMINAL_DECLARE_EARLY(vc_consterm, vc_termclass, NULL);
+
+/* The renderer's terminal class, once the console has been probed. */
+#define	VC_TERM()	(vc_renderer != NULL ? vc_renderer->vr_term : NULL)
+
+static void
+vcterm_bell(struct terminal *tm)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc != NULL && tc->tc_bell != NULL)
+		tc->tc_bell(tm);
+}
+
+static void
+vcterm_cursor(struct terminal *tm __unused, const term_pos_t *p)
+{
+
+	gc_update_cursor(p);
+}
+
+static void
+vcterm_putchar(struct terminal *tm __unused, const term_pos_t *p,
+    term_char_t c)
+{
+
+	gc_paint_char(p, c);
+}
+
+static void
+vcterm_fill(struct terminal *tm __unused, const term_rect_t *r,
+    term_char_t c)
+{
+
+	gc_clear_rect(r, c);
+}
+
+static void
+vcterm_copy(struct terminal *tm __unused, const term_rect_t *r,
+    const term_pos_t *p)
+{
+
+	gc_copy_rect(r, p);
+}
+
+static void
+vcterm_pre_input(struct terminal *tm __unused)
+{
+
+	gc_lock();
+}
+
+static void
+vcterm_post_input(struct terminal *tm __unused)
+{
+
+	gc_unlock();
+}
+
+static void
+vcterm_param(struct terminal *tm, int cmd, unsigned int arg)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc != NULL && tc->tc_param != NULL)
+		tc->tc_param(tm, cmd, arg);
+}
+
+/*
+ * The end of a batch of output. The renderer's own done callback gets the
+ * console ready for kdb or a panic (it puts the console back on the screen
+ * a display server had); then the text is drawn: at once under kdb or in
+ * a panic, else from the renderer's thread.
+ */
+static void
+vcterm_done(struct terminal *tm)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc != NULL && tc->tc_done != NULL)
+		tc->tc_done(tm);
+	gc_update(kdb_active || KERNEL_PANICKED());
+}
+
+/*
+ * cninit: pick the renderer (the highest-priority one wins if a kernel
+ * ever has two; NextBSD has vt(4)), adopt its softc and gc_ops, and let it
+ * probe the screen.
+ */
+static void
+vcterm_cnprobe(struct terminal *tm, struct consdev *cp)
+{
+	const struct vc_renderer * const *rp;
+
+	if (vc_renderer == NULL) {
+		SET_FOREACH(rp, vc_renderer_set) {
+			vc_renderer = *rp;
+			break;
+		}
+	}
+	if (vc_renderer == NULL || vc_renderer->vr_term->tc_cnprobe == NULL) {
+		cp->cn_pri = CN_DEAD;
+		return;
+	}
+	tm->tm_softc = vc_renderer->vr_softc;
+	gc_set_ops(vc_renderer->vr_gc, vc_renderer->vr_softc);
+	vc_renderer->vr_term->tc_cnprobe(tm, cp);
+}
+
+static int
+vcterm_cngetc(struct terminal *tm)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc == NULL || tc->tc_cngetc == NULL)
+		return (-1);
+	return (tc->tc_cngetc(tm));
+}
+
+static void
+vcterm_cngrab(struct terminal *tm)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc != NULL && tc->tc_cngrab != NULL)
+		tc->tc_cngrab(tm);
+}
+
+static void
+vcterm_cnungrab(struct terminal *tm)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc != NULL && tc->tc_cnungrab != NULL)
+		tc->tc_cnungrab(tm);
+}
+
+static void
+vcterm_opened(struct terminal *tm, int opened)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc != NULL && tc->tc_opened != NULL)
+		tc->tc_opened(tm, opened);
+}
+
+static int
+vcterm_ioctl(struct terminal *tm, u_long cmd, caddr_t data, struct thread *td)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc == NULL || tc->tc_ioctl == NULL)
+		return (ENOIOCTL);
+	return (tc->tc_ioctl(tm, cmd, data, td));
+}
+
+static int
+vcterm_mmap(struct terminal *tm, vm_ooffset_t offset, vm_paddr_t *paddr,
+    int nprot, vm_memattr_t *memattr)
+{
+	const struct terminal_class *tc = VC_TERM();
+
+	if (tc == NULL || tc->tc_mmap == NULL)
+		return (-1);
+	return (tc->tc_mmap(tm, offset, paddr, nprot, memattr));
+}
 
 static struct mtx vc_progress_lock;
 static bool vc_lock_inited;
@@ -124,7 +426,15 @@ static bool gc_paused_progress;
 static u_int gc_pause_depth;		/* nested kPEDisableScreen, under the lock */
 static volatile u_int vc_flush_busy;	/* backend flushes in flight */
 static bool vc_progress_enable;
+/*
+ * The spinner has drawn a step of its own, so it is visibly turning. Until
+ * then a repaint shows the logo alone: a spinner frame that stands still
+ * while the callouts are not running yet reads as a hang, not as progress.
+ */
+static bool vc_spinning;
 static bool vc_released;
+static bool vc_server;		/* a display server owns the screen (#1073) */
+static struct fb_info *vc_pending_fb;	/* new geometry, adopted at Enable */
 static u_int vc_progress_step;
 static volatile int vc_text_disabled;
 static volatile int vc_panicked;
@@ -155,6 +465,12 @@ bool
 PE_graphics_console_active(void)
 {
 	return (vc_text_disabled != 0 && vc_panicked == 0);
+}
+
+bool
+PE_display_server_active(void)
+{
+	return (vc_server && vc_panicked == 0);
 }
 
 u_int
@@ -401,7 +717,8 @@ vc_paint_boot_graphics(struct fb_info *fb)
 	flush = NULL;
 	VC_LOCK();
 	step = vc_progress_step;
-	if (!vc_panicked && (fb->fb_flags & FB_FLAG_NOWRITE) == 0)
+	if (vc_spinning && vc_progress_enable && !vc_panicked &&
+	    (fb->fb_flags & FB_FLAG_NOWRITE) == 0)
 		vc_draw_spinner(fb, &f, &g, step, lut);
 	if (vc_flush != NULL && vc_flush_fb == fb) {
 		flush = vc_flush;
@@ -415,8 +732,8 @@ vc_paint_boot_graphics(struct fb_info *fb)
 }
 
 /*
- * kPEDisableScreen for a framebuffer that is going away (vt_deallocate(),
- * a driver detaching): forget it, and its flush, before the op returns, and
+ * kPEDisableScreen for a framebuffer that is going away (a driver
+ * detaching, PE_console_fb_departing()): forget it, and its flush, before the op returns, and
  * wait out a flush already in flight, so the driver may free it next. The
  * patch 0058 race, for the spinner. Takes only the spinner's lock; never
  * sleeps.
@@ -427,6 +744,8 @@ vc_forget_fb(struct fb_info *fb)
 	VC_LOCK();
 	if (vc_fb == fb)
 		vc_fb = NULL;
+	if (vc_pending_fb == fb)
+		vc_pending_fb = NULL;
 	if (vc_flush_fb == fb) {
 		vc_flush_fb = NULL;
 		vc_flush = NULL;
@@ -466,6 +785,7 @@ vc_progress_task(void *arg __unused)
 		vc_progress_step = (vc_progress_step + 1) % VC_SPIN_FRAMES;
 		vc_draw_spinner(vc_fb, &vc_fmt_cur, &vc_geom_cur,
 		    vc_progress_step, vc_lut);
+		vc_spinning = true;
 		fb = vc_fb;
 		g = vc_geom_cur;
 		if (vc_flush_fb == fb && vc_flush != NULL) {
@@ -480,45 +800,6 @@ vc_progress_task(void *arg __unused)
 	}
 	if (again)
 		vc_progress_arm();
-}
-
-/*
- * Paint the spinner square with the background, xnu restoring its
- * save-under when the spinner stops for kPEReleaseScreen: the display
- * server gets the background and the cube, never a frozen spinner frame.
- */
-static void
-vc_progress_erase(void)
-{
-	struct fb_info *fb;
-	pe_fb_flush_t *flush;
-	struct vc_geom g;
-	u_int x, y;
-
-	fb = NULL;
-	flush = NULL;
-	bzero(&g, sizeof(g));
-	VC_LOCK();
-	if (vc_fb != NULL && !vc_panicked &&
-	    (vc_fb->fb_flags & FB_FLAG_NOWRITE) == 0 &&
-	    vc_geom_cur.sx + vc_geom_cur.sd <= (u_int)vc_fb->fb_width &&
-	    vc_geom_cur.sy + vc_geom_cur.sd <= (u_int)vc_fb->fb_height) {
-		fb = vc_fb;
-		g = vc_geom_cur;
-		for (y = 0; y < g.sd; y++)
-			for (x = 0; x < g.sd; x++)
-				vc_put(fb, &vc_fmt_cur, g.sx + x, g.sy + y,
-				    vc_lut[0]);
-		if (vc_flush_fb == fb && vc_flush != NULL) {
-			flush = vc_flush;
-			atomic_add_int(&vc_flush_busy, 1);
-		}
-	}
-	VC_UNLOCK();
-	if (flush != NULL) {
-		flush(fb, g.sx, g.sy, g.sd, g.sd);
-		atomic_subtract_rel_int(&vc_flush_busy, 1);
-	}
 }
 
 /* Start or stop the spinner (xnu's vc_progress_set()); no delay here. */
@@ -554,7 +835,15 @@ SYSINIT(vc_progress, SI_SUB_SOFTINTR, SI_ORDER_ANY, vc_progress_init, NULL);
 
 /* ----------------------------------------------------- state machine ---- */
 
-/* xnu's gc_enable(): text console on or off. */
+/*
+ * xnu's gc_enable(): text console on or off. Turning it on redraws the
+ * whole text screen from the renderer's text (gc_buffer), as xnu's
+ * gc_enable(TRUE) does: nothing else may change the text just then (a
+ * display server giving the screen back, getty taking it), so without this
+ * the screen would stay as the server left it until the next output
+ * (E93, nextbsd/nextbsd#1076). The renderer sees the new generation and
+ * redraws everything (PE_console_text_generation()).
+ */
 static void
 gc_enable(bool text)
 {
@@ -562,6 +851,7 @@ gc_enable(bool text)
 		if (vc_text_disabled) {
 			vc_text_disabled = 0;
 			atomic_add_int(&vc_text_gen, 1);
+			gc_update(false);
 		}
 	} else
 		vc_text_disabled = 1;
@@ -569,8 +859,8 @@ gc_enable(bool text)
 
 /*
  * xnu's gc_pause(): the spinner around a framebuffer change. NextBSD nests
- * it: vt(4) brackets every backend switch and a DRM driver may bracket its
- * own freeze around that, so only the outermost Disable saves the spinner's
+ * it: a framebuffer driver brackets its console move and a DRM driver may
+ * bracket its own freeze around that, so only the outermost Disable saves the spinner's
  * state and only the matching Enable restores it. An Enable with no Disable
  * outstanding does nothing.
  */
@@ -622,6 +912,7 @@ vc_set_fb(struct fb_info *fb)
 	}
 	VC_LOCK();
 	vc_fb = fb;
+	vc_pending_fb = NULL;
 	if (fb != NULL) {
 		vc_fmt_cur = f;
 		vc_geom_cur = g;
@@ -630,11 +921,59 @@ vc_set_fb(struct fb_info *fb)
 	VC_UNLOCK();
 }
 
+/*
+ * kPEBaseAddressChange: the console moved to `fb'. xnu keeps the geometry
+ * and swaps only the base, so only a record of the same size and pixel
+ * format is taken; the stride may differ, every draw reads it from the
+ * record. Another geometry is not drawn into: the old record is forgotten
+ * (its driver may be about to free it) and `fb' waits in vc_pending_fb for
+ * the kPEEnableScreen closing the Disable/Enable pair, which adopts it
+ * whether or not it names a framebuffer (PE_console_fb_arrived()'s does
+ * not). With no record yet, `fb' is adopted as it is.
+ */
+static void
+vc_move_fb(struct fb_info *fb)
+{
+	struct fb_info *old;
+	struct vc_fmt f;
+	bool same;
+
+	if (vc_fmt_from_fb(fb, &f) != 0) {
+		VC_LOCK();
+		old = vc_fb;
+		VC_UNLOCK();
+		if (old != NULL)
+			vc_forget_fb(old);
+		return;
+	}
+	VC_LOCK();
+	old = vc_fb;
+	same = old != NULL && old->fb_width == fb->fb_width &&
+	    old->fb_height == fb->fb_height &&
+	    memcmp(&f, &vc_fmt_cur, sizeof(f)) == 0;
+	if (same)
+		vc_fb = fb;
+	VC_UNLOCK();
+	if (old == NULL) {
+		vc_set_fb(fb);
+		return;
+	}
+	if (same)
+		return;
+	vc_forget_fb(old);
+	VC_LOCK();
+	vc_pending_fb = fb;
+	VC_UNLOCK();
+}
+
 void
 vc_console_fb(struct fb_info *fb, int op)
 {
 	switch (op) {
 	case kPEBaseAddressChange:
+		if (fb != NULL)
+			vc_move_fb(fb);
+		break;
 	case kPEEnableScreen:
 		if (fb != NULL)
 			vc_set_fb(fb);
@@ -684,6 +1023,7 @@ PE_set_console_flush(struct fb_info *fb, pe_fb_flush_t *flush)
 void
 initialize_screen(PE_Video *info, unsigned int op)
 {
+	struct fb_info *pending;
 	bool graphics_now;
 
 	vc_lock_init();
@@ -709,8 +1049,21 @@ initialize_screen(PE_Video *info, unsigned int op)
 		break;
 
 	case kPEAcquireScreen:
+		if (vc_server) {
+			/* The display server gave the screen back (#1073). */
+			vc_server = false;
+			vc_progress_set(false, 0);
+			gc_pause_reset();
+			gc_acquired = true;
+			gc_desire_text = false;
+			gc_enable(true);
+			break;
+		}
 		if (gc_acquired)
 			break;
+		/* A released spinner never restarts (#1065). */
+		if (vc_released)
+			graphics_now = false;
 		if (graphics_now) {
 			/* Text off before the paint: vt(4) must not race it. */
 			gc_enable(false);
@@ -728,11 +1081,20 @@ initialize_screen(PE_Video *info, unsigned int op)
 		break;
 
 	case kPEEnableScreen:
+		/* A new geometry from kPEBaseAddressChange lands now. */
+		VC_LOCK();
+		pending = vc_pending_fb;
+		VC_UNLOCK();
+		if (pending != NULL)
+			vc_set_fb(pending);
 		if (gc_acquired)
 			gc_pause(false);
 		break;
 
 	case kPETextScreen:
+		/* No text console draws under a display server (#1073). */
+		if (vc_server)
+			break;
 		/*
 		 * NextBSD: after kPEReleaseScreen the screen can still come
 		 * back to text (getty after loginwindow, a display server
@@ -752,26 +1114,22 @@ initialize_screen(PE_Video *info, unsigned int op)
 
 	case kPEReleaseScreen:
 		/*
-		 * NextBSD: a text console already owns the screen (getty
-		 * took it with kPETextScreen, or graphics never did):
-		 * there is no splash to release, and turning text off now
-		 * would leave a dead console when the display server
-		 * exits.
+		 * A display server owns the screen until it gives it back
+		 * with kPEAcquireScreen (#1073). On a text boot, or after
+		 * getty took the screen, text goes off too: the server's
+		 * pixels are never drawn over, and the screen comes back to
+		 * text when the server closes the framebuffer or dies.
 		 */
-		if (!vc_text_disabled)
-			break;
+		vc_server = true;
 		if (gc_acquired)
 			vc_released = true;
 		gc_acquired = false;
 		gc_desire_text = false;
-		if (!gc_graphics_boot)
-			break;
 		/* xnu: the display server owns the pixels; text stays off. */
 		gc_enable(false);
 		vc_progress_set(false, 0);
 		gc_pause_reset();
-		/* xnu restores the save-under: the spinner goes, the rest stays. */
-		vc_progress_erase();
+		/* xnu keeps every pixel: the display server paints over them. */
 		break;
 
 	case kPERefreshBootGraphics:
@@ -802,6 +1160,8 @@ vc_sysctl_state(SYSCTL_HANDLER_ARGS)
 
 	if (vc_panicked)
 		s = "panic";
+	else if (vc_server)
+		s = "server";
 	else if (!gc_graphics_boot)
 		s = "text";
 	else if (!gc_acquired)

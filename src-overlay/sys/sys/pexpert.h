@@ -151,18 +151,60 @@ void	PE_late_console_fb(struct fb_info *fb);
  */
 bool	PE_graphics_console_active(void);
 
+/*
+ * NextBSD (E93, nextbsd/nextbsd#1073): true while a display server owns the
+ * screen, from its first DRM master (kPEReleaseScreen) until the last one
+ * is dropped (kPEAcquireScreen): it closed its framebuffer or died, as
+ * xnu's IOFramebuffer open/close. The text console neither draws nor takes
+ * keyboard input meanwhile; the server reads input through evdev. False
+ * after a panic. Lock-free; safe from any context.
+ */
+bool	PE_display_server_active(void);
+
 /* The boot mode PE_init_console() chose: GRAPHICS_MODE or FB_TEXT_MODE. */
 int	PE_boot_display(void);
 
 /*
- * vt(4) glue (NextBSD).
+ * NextBSD (E93): the display mode the booter chose, on a graphics boot.
+ * True, with its size, when the loader's record asked for graphics (with
+ * or without a linear framebuffer; without a record, when cninit entered
+ * graphics on the EFI framebuffer) and nothing made this a text boot (-v,
+ * -s, -a, a serial console). A display driver that creates its own
+ * scanout (virtio_gpu) sizes it from this instead of the display's
+ * preferred mode, so the mode stays the booter's until the display server
+ * sets its own. False on a text boot.
+ */
+bool	PE_boot_video_mode(uint32_t *width, uint32_t *height);
+
+/*
+ * Framebuffer drivers (NextBSD, E93 nextbsd/nextbsd#1067). As xnu's
+ * IOFramebuffer reports the console's framebuffer to the platform expert
+ * itself (setConsoleInfo() -> PE_initialize_console()), every NextBSD
+ * framebuffer driver reports its framebuffer's arrival and departure here,
+ * and vt(4) is only the text renderer it hands the framebuffer to: vt(4)
+ * neither sends console ops nor decides who owns the screen.
  *
- * PE_boot_console_fb(): vt_fb_init() offers each framebuffer it brings up
- * instead of blanking it. When it is the booter's framebuffer on a graphics
- * boot, the platform expert takes it as the console framebuffer, sends
- * kPEAcquireScreen (paint the whole splash, start the spinner) and returns
- * true: vt(4) must not blank it. Otherwise false, and vt(4) blanks as
- * always.
+ * PE_boot_console_fb(): the driver of the booter's framebuffer (efifb,
+ * vbefb, simplefb at cninit; bcm2835_fbd or virtio_gpu after
+ * PE_late_console_fb()) offers it before it hands it to vt(4). When it is
+ * the booter's framebuffer on a graphics boot, the platform expert takes it
+ * as the console framebuffer, sends kPEAcquireScreen (paint the whole
+ * splash, start the spinner) and returns true. Otherwise false.
+ *
+ * PE_console_fb_arriving() / PE_console_fb_arrived(): bracket handing a
+ * framebuffer to vt(4) after boot (fbd(4) drivers, virtio_gpu; drm-kmod
+ * sends the same ops through pe_console_op). Arriving offers it as the boot
+ * framebuffer and, if it is not, while graphics own the screen sends
+ * kPEDisableScreen (pause the spinner) and kPERefreshBootGraphics into it,
+ * so its first scanout already shows the splash; it returns true when an
+ * Arrived must follow. Arrived sends kPEBaseAddressChange to it when vt(4)
+ * adopted it (`adopted'), then kPEEnableScreen. vt(4) never clears a
+ * framebuffer while PE_graphics_console_active().
+ *
+ * PE_console_fb_departing(): a driver is about to free `fb': the spinner
+ * forgets it and its flush before this returns (kPEDisableScreen(fb), then
+ * kPEEnableScreen; the spinner has nothing to draw on until the next
+ * framebuffer arrives). A no-op on a text boot.
  *
  * PE_console_text_generation(): bumped each time graphics hand the screen
  * back to text (kPETextScreen, panic). vt(4) redraws the whole screen
@@ -175,6 +217,9 @@ int	PE_boot_display(void);
  * It must not sleep. NULL unregisters.
  */
 bool	PE_boot_console_fb(struct fb_info *fb);
+bool	PE_console_fb_arriving(struct fb_info *fb);
+void	PE_console_fb_arrived(struct fb_info *fb, bool adopted);
+void	PE_console_fb_departing(struct fb_info *fb);
 u_int	PE_console_text_generation(void);
 typedef void pe_fb_flush_t(struct fb_info *fb, u_int x, u_int y, u_int w,
 	    u_int h);
@@ -213,16 +258,24 @@ void	PE_panic_console(void);
  *                                 mapping before this returns. fb may be NULL.
  *     kPEEnableScreen (6)         writes are safe again; resume. fb, when not
  *                                 NULL, becomes the console framebuffer.
- *     kPEBaseAddressChange (8)    the console moved to fb (a new fbdev
- *                                 buffer, same or new geometry): swap the
- *                                 record under the spinner's lock, never clear.
+ *     kPEBaseAddressChange (8)    the console moved to fb: swap the base
+ *                                 under the spinner's lock and keep the
+ *                                 geometry, as xnu does; never clear. A new
+ *                                 size or pixel format is a full
+ *                                 kPEDisableScreen/kPEEnableScreen(fb): this
+ *                                 op then only drops the old record, and the
+ *                                 Enable adopts fb.
  *     kPERefreshBootGraphics (9)  paint the boot graphics (background, logo,
  *                                 current spinner frame) into fb, or into the
  *                                 console framebuffer when fb is NULL, e.g. to
  *                                 pre-fill a new fbdev buffer before its first
- *                                 scanout. Does not change the record.
+ *                                 scanout. Always repaints, even into the
+ *                                 buffer already on screen. Does not change
+ *                                 the record.
  *     kPEReleaseScreen (5)        a client owns the screen now: stop the
- *                                 spinner, keep the pixels. fb may be NULL.
+ *                                 spinner and keep every pixel, including the
+ *                                 spinner's last frame. fb may be NULL. A
+ *                                 released spinner never restarts.
  *   Any other op is ignored. The handler takes only a spin mutex and never
  *   sleeps, so it may be invoked with sleep mutexes or sx locks held (DRM
  *   modeset locks, the console lock), but not with a spin lock held or from
@@ -234,9 +287,12 @@ void	PE_panic_console(void);
  *   i.e. a display server took or released the screen.
  *     dev  the newbus device the DRM driver attached to
  *          (drm_device->dev->bsddev), as for drm_connector_hotplug.
- *   The kernel turns the first acquire into kPEReleaseScreen (keep the
- *   pixels, stop the spinner), as IOFramebuffer does when the WindowServer
- *   opens it. Same context rules as pe_console_op.
+ *   The kernel turns the first master on any device into kPEReleaseScreen
+ *   (keep the pixels, stop the spinner, text off) and the last one dropped
+ *   into kPEAcquireScreen (text back), on graphics and text boots alike,
+ *   as IOFramebuffer does when the WindowServer opens and closes it
+ *   (nextbsd/nextbsd#1073). A crash drops the master when the fd closes.
+ *   Same context rules as pe_console_op.
  * ---------------------------------------------------------------------------
  */
 typedef void (*pe_console_op_fn)(void *, struct fb_info *, int);

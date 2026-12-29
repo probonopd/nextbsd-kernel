@@ -225,6 +225,25 @@ struct ioreg_interest_reg {
 	uint32_t	notify_port;	/* in: mach_port_name_t (recv right name) */
 };
 
+/*
+ * IOREGIOCACK (#1066): Darwin's IOServiceAcknowledgeNotification. Some
+ * interest messages wait for an answer: an IOFramebuffer's
+ * kIOMessageServiceIsSuspended (a display was connected or disconnected)
+ * carries a reference in argument[1], and the framebuffer sends no further
+ * one until a client acknowledges that reference. `id` is the entry the
+ * message came from and `ref` the reference it carried. The caller must
+ * hold a live IOREG_INTEREST_GENERAL watch on `id` that its own process
+ * registered. Returns 0, ENOENT if `id` is not a live entry, EOPNOTSUPP if
+ * the entry takes no acknowledgements, EPERM if the caller has no watch on
+ * it, EINVAL if `ref` is not the outstanding one, ENOSYS on a kernel built
+ * without COMPAT_MACH. Self-contained / fixed-size for 32- and 64-bit ABI
+ * parity.
+ */
+struct ioreg_ack {
+	uint64_t	id;		/* in: registry id of the entry */
+	uint64_t	ref;		/* in: the message's reference */
+};
+
 #define	IOREGIOCROOT	_IOR('R', 1, uint64_t)		   /* get root node id */
 #define	IOREGIOCCHILDREN _IOWR('R', 2, struct ioreg_children) /* enum children */
 #define	IOREGIOCNODE	_IOWR('R', 3, struct ioreg_node)   /* node by id (in id) */
@@ -233,6 +252,7 @@ struct ioreg_interest_reg {
 #define	IOREGIOCWATCH	_IOW('R', 6, struct ioreg_watch_reg) /* register notify */
 #define	IOREGIOCTESTEVENT _IOW('R', 7, struct ioreg_test_event) /* inject event */
 #define	IOREGIOCINTEREST _IOW('R', 8, struct ioreg_interest_reg) /* interest */
+#define	IOREGIOCACK	_IOW('R', 9, struct ioreg_ack)	   /* acknowledge */
 
 #ifdef _KERNEL
 /*
@@ -246,11 +266,12 @@ struct ioreg_interest_reg {
  * ioreg_publish_virtual() inserts a live entry under `parent` (its newbus
  * node), or under the synthetic "IOResources" node (a child of the root,
  * created on first use, as on Darwin) when `parent` is NULL. `props` is an
- * optional bag of extra keys (strings, numbers, bools); ownership passes to
- * the registry in every case. The registry's own keys (id, name, class, ...)
- * win over a caller key of the same name. Returns the new entry's stable id,
- * or 0 on bad arguments. ARRIVE+MATCHED go to matching watches, coalesced
- * with an in-flight newbus probe/attach like a device_attach.
+ * optional bag of extra keys (strings, numbers, bools and binary data, which
+ * libIOKit turns into CFString, CFNumber, CFBoolean and CFData); ownership
+ * passes to the registry in every case. The registry's own keys (id, name,
+ * class, ...) win over a caller key of the same name. Returns the new entry's
+ * stable id, or 0 on bad arguments. ARRIVE+MATCHED go to matching watches,
+ * coalesced with an in-flight newbus probe/attach like a device_attach.
  *
  * ioreg_retire_virtual() sends DEPART and marks the entry detached. Its
  * snapshot stays readable (IOREGIOCNODE / IOREGIOCPROPS) while it lingers;
@@ -263,6 +284,15 @@ struct ioreg_interest_reg {
 struct _device;
 struct nvlist;
 uint64_t ioreg_publish_virtual(struct _device *parent, const char *name,
+	    const char *classname, struct nvlist *props);
+/*
+ * ioreg_publish_virtual_under() is ioreg_publish_virtual() with a live
+ * virtual entry as the parent, given by its registry id: IODisplay under
+ * IOFramebuffer (nextbsd/nextbsd#1058). Returns 0, and frees `props`, if
+ * `parent_id` is not a live virtual entry. The caller retires the children
+ * before their parent; the registry doesn't cascade.
+ */
+uint64_t ioreg_publish_virtual_under(uint64_t parent_id, const char *name,
 	    const char *classname, struct nvlist *props);
 int	ioreg_retire_virtual(uint64_t id);
 
@@ -281,15 +311,15 @@ void	ioreg_message_device(struct _device *dev, uint32_t message,
 
 /*
  * Live property updates (#241), IORegistryEntry::setProperty() on Darwin.
- * ioreg_update_virtual() merges `props` (strings, numbers, bools; other
- * types are dropped) into the bag of the live virtual entry `id`: a key in
- * `props` replaces the entry's earlier value for that key, keys it does not
- * name are kept, and the registry's own keys (id, name, class, ...) still
- * win. The new bag is swapped in whole, so IOREGIOCPROPS never sees a partial
+ * ioreg_update_virtual() merges `props` (strings, numbers, bools, binary;
+ * other types are dropped) into the bag of the live virtual entry `id`: a key
+ * in `props` replaces the entry's earlier value for that key, keys it does not
+ * name are kept, and the registry's own keys (id, name, class, ...) still win.
+ * The new bag is swapped in whole, so IOREGIOCPROPS never sees a partial
  * update. Ownership of `props` passes to the registry in every case. On
  * success kIOMessageServicePropertyChange (arguments 0, 0) then goes to every
- * IOREGIOCINTEREST watch on the entry. Returns 0, EINVAL for a NULL or
- * errored `props`, ENOENT if `id` is not a live virtual entry, ENOMEM.
+ * IOREGIOCINTEREST watch on the entry. Returns 0, EINVAL for a NULL or errored
+ * `props`, ENOENT if `id` is not a live virtual entry, ENOMEM.
  *
  * ioreg_message_entry() is ioreg_message_device() by registry id, for any
  * live entry (virtual ones included); a stale or retired id matches nothing.
@@ -306,7 +336,7 @@ void	ioreg_message_entry(uint64_t id, uint32_t message, uint64_t arg0,
  * Darwin: a key whose value is made when it is read. IOHIDSystem's
  * HIDIdleTime is one. ioreg_set_serializer() gives the live virtual entry
  * `id` a function that IOREGIOCPROPS calls on every read, with `arg` and an
- * empty bag to fill (strings, numbers, bools; other types are dropped). Its
+ * empty bag to fill (strings, numbers, bools, binary; others dropped). Its
  * keys win over the entry's stored keys of the same name; the registry's
  * own keys still win over both. It is called with no registry lock held,
  * in the reader's thread, so it may sleep but must not call back into the
@@ -317,6 +347,19 @@ void	ioreg_message_entry(uint64_t id, uint32_t message, uint64_t arg0,
  */
 typedef void	ioreg_serializer_t(void *arg, struct nvlist *bag);
 int	ioreg_set_serializer(uint64_t id, ioreg_serializer_t *fn, void *arg);
+
+/*
+ * Acknowledgements (#1066), the producer side of IOREGIOCACK.
+ * ioreg_set_ack_handler() gives the live virtual entry `id` a function
+ * that IOREGIOCACK calls, in the caller's thread with no registry lock
+ * held, with `arg`, the caller's watch handle (`client`, as in
+ * ioreg_interest_clients()) and the reference it acknowledges; its return
+ * value is the ioctl's. Lifetime rules as for ioreg_set_serializer(). A
+ * NULL `fn` removes it. Returns 0, or ENOENT if `id` is not a live virtual
+ * entry. May sleep (sx).
+ */
+typedef int	ioreg_ack_handler_t(void *arg, uint64_t client, uint64_t ref);
+int	ioreg_set_ack_handler(uint64_t id, ioreg_ack_handler_t *fn, void *arg);
 
 /*
  * Per-client interest messages (#243), for a sender that messages each

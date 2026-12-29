@@ -36,6 +36,7 @@
 #include <sys/bus.h>
 #include <sys/cons.h>
 #include <sys/eventhandler.h>
+#include <machine/atomic.h>
 #include <sys/fbio.h>
 #include <sys/linker.h>
 #include <sys/msgbuf.h>
@@ -71,6 +72,23 @@ PE_serial_console_requested(void)
 	    strstr(buf, "comconsole") != NULL)
 		return (1);
 	return (0);
+}
+
+/*
+ * NextBSD (nextbsd/nextbsd#1136): the graphical boot is opt-in. The loader
+ * reads boot_splash="YES" from loader.conf.d (the desktop packages ship it)
+ * and hands over a boot video record saying graphics or text. A boot with
+ * no loader, the Raspberry Pi 5 medium's, has no record: there the kenv
+ * boot_splash (from cmdline.txt, which the image build writes only for a
+ * desktop) decides the same thing. Unset, the boot is text.
+ */
+static int
+pe_boot_splash_requested(void)
+{
+	char buf[8];
+
+	return (getenv_string("boot_splash", buf, sizeof(buf)) &&
+	    strcasecmp(buf, "YES") == 0);
 }
 
 static void
@@ -193,6 +211,38 @@ PE_boot_display(void)
 }
 
 /*
+ * NextBSD (E93): see <sys/pexpert.h>. The text-boot checks are
+ * PE_late_console_fb()'s, so a driver that adopts the mode here and then
+ * enters graphics there agrees with it.
+ */
+bool
+PE_boot_video_mode(uint32_t *width, uint32_t *height)
+{
+	const struct nbsd_boot_video *bv;
+
+	if (!PE_state.initialized || pe_requested_display != GRAPHICS_MODE)
+		return (false);
+	if ((boothowto & (RB_SINGLE | RB_VERBOSE | RB_ASKNAME | RB_SERIAL |
+	    RB_MULTIPLE)) != 0 || PE_serial_console_requested())
+		return (false);
+	bv = PE_state.boot_video;
+	if (bv != NULL) {
+		if (bv->v_display != NBSD_BOOT_VIDEO_GRAPHICS ||
+		    bv->v_width == 0 || bv->v_height == 0)
+			return (false);
+		*width = bv->v_width;
+		*height = bv->v_height;
+		return (true);
+	}
+	if (pe_boot_display != GRAPHICS_MODE || PE_state.video.v_width == 0 ||
+	    PE_state.video.v_height == 0)
+		return (false);
+	*width = PE_state.video.v_width;
+	*height = PE_state.video.v_height;
+	return (true);
+}
+
+/*
  * xnu pe_init.c PE_initialize_console(), without the serial-console switch:
  * NextBSD's console list (cn_devlist) is not changed here.
  */
@@ -252,11 +302,14 @@ pe_video_from_fb(PE_Video *v, const struct fb_info *fb)
  * framebuffer only turns up when bcm2835_fbd(4) attaches; it calls this
  * just before handing the framebuffer to vt(4). If cninit's own half of
  * the decision was graphics (no -v, -s, -a, no serial console requested)
+ * and the boot asked for the splash (the kenv boot_splash="YES", from
+ * cmdline.txt on a desktop medium; nextbsd/nextbsd#1136)
  * and nothing else has claimed the console yet, build PE_state.video from
  * the firmware framebuffer and enter kPEGraphicsMode, as xnu's ARM
- * PE_init_platform() does from the device tree's video record. vt(4)'s
- * first vd_init on it then sends kPEAcquireScreen (PE_boot_console_fb()),
- * which paints the compiled-in splash and starts the spinner. The style
+ * PE_init_platform() does from the device tree's video record. The driver
+ * then offers it with PE_console_fb_arriving(), which sends
+ * kPEAcquireScreen (PE_boot_console_fb()): the compiled-in splash is
+ * painted and the spinner starts before vt(4) sees the framebuffer. The style
  * is the compiled-in kenv (config/rpi5.env), read at cninit.
  *
  * virtio_gpu(4) calls it too, for a virtio-gpu VM: the loader asked for
@@ -285,6 +338,13 @@ PE_late_console_fb(struct fb_info *fb)
 	if ((boothowto & (RB_SINGLE | RB_VERBOSE | RB_ASKNAME | RB_SERIAL |
 	    RB_MULTIPLE)) != 0 || PE_serial_console_requested())
 		return;
+	/*
+	 * No loader decided (no record): the splash only when the boot asked
+	 * for it (nextbsd/nextbsd#1136). A virtio-gpu VM's record already
+	 * says graphics, which the loader chose from loader.conf.
+	 */
+	if (bv == NULL && !pe_boot_splash_requested())
+		return;
 	if (fb->fb_pbase == 0 || fb->fb_width <= 0 || fb->fb_height <= 0 ||
 	    fb->fb_stride <= 0 || fb->fb_bpp == 0)
 		return;
@@ -307,6 +367,60 @@ PE_initialize_console_fb(struct fb_info *fb, int op)
 	pe_video_from_fb(&v, fb);
 	vc_console_fb(fb, op);
 	return (PE_initialize_console(&v, op));
+}
+
+/*
+ * NextBSD (E93, nextbsd/nextbsd#1067): a framebuffer driver reports its
+ * framebuffer to the platform expert itself, as xnu's IOFramebuffer does
+ * through setConsoleInfo(), and vt(4) is only the text renderer it hands
+ * the framebuffer to. See <sys/pexpert.h>. drm-kmod sends the same ops
+ * through the pe_console_op eventhandler (drm-kmod-patch 0009-0011 in
+ * nextbsd-kernel-extensions-graphics).
+ *
+ * Arriving: the booter's framebuffer is adopted as it is
+ * (PE_boot_console_fb(), kPEAcquireScreen). Any other framebuffer that
+ * arrives while graphics own the screen is a console move: the spinner
+ * pauses (kPEDisableScreen) and the boot graphics are painted into the new
+ * buffer (kPERefreshBootGraphics), so its first scanout already shows the
+ * splash; the driver then hands it to vt(4), which does not clear it, and
+ * Arrived moves the console onto it (kPEBaseAddressChange) and resumes
+ * (kPEEnableScreen). On a text boot neither does anything.
+ */
+bool
+PE_console_fb_arriving(struct fb_info *fb)
+{
+	if (fb == NULL || pe_boot_display != GRAPHICS_MODE)
+		return (false);
+	if (PE_boot_console_fb(fb))
+		return (false);
+	if (!PE_graphics_console_active())
+		return (false);
+	PE_initialize_console(NULL, kPEDisableScreen);
+	PE_initialize_console_fb(fb, kPERefreshBootGraphics);
+	return (true);
+}
+
+void
+PE_console_fb_arrived(struct fb_info *fb, bool adopted)
+{
+	if (adopted && fb != NULL && PE_graphics_console_active())
+		PE_initialize_console_fb(fb, kPEBaseAddressChange);
+	PE_initialize_console(NULL, kPEEnableScreen);
+}
+
+/*
+ * Departing: the driver is about to free `fb'. The spinner forgets it, and
+ * its flush, before this returns (the patch 0058 race, for the spinner);
+ * with nothing left to draw on, it stays idle until the next framebuffer
+ * arrives.
+ */
+void
+PE_console_fb_departing(struct fb_info *fb)
+{
+	if (fb == NULL || pe_boot_display != GRAPHICS_MODE)
+		return;
+	PE_initialize_console_fb(fb, kPEDisableScreen);
+	PE_initialize_console(NULL, kPEEnableScreen);
 }
 
 /*
@@ -397,13 +511,35 @@ pe_console_op_handler(void *arg __unused, struct fb_info *fb, int op)
 	PE_initialize_console_fb(fb, op);
 }
 
+/*
+ * xnu's IOFramebuffer open/close (nextbsd/nextbsd#1073): a display server
+ * owns the screen from its first DRM master until the last master is
+ * dropped (it closed the device or died). The first acquire releases the
+ * console (kPEReleaseScreen: pixels kept, text off), the last drop
+ * re-acquires it (kPEAcquireScreen: text back). On text boots too: no VT
+ * mode decides who draws. Counted across devices; drm_set_master() and
+ * drm_drop_master() pair up per device.
+ */
+static u_int pe_drm_masters;
+
 static void
 pe_drm_master_handler(void *arg __unused, device_t dev __unused,
     int acquired)
 {
-	if (pe_boot_display != GRAPHICS_MODE || !acquired)
+	u_int n;
+
+	if (acquired) {
+		if (atomic_fetchadd_int(&pe_drm_masters, 1) == 0)
+			PE_initialize_console(NULL, kPEReleaseScreen);
 		return;
-	PE_initialize_console(NULL, kPEReleaseScreen);
+	}
+	do {
+		n = atomic_load_int(&pe_drm_masters);
+		if (n == 0)
+			return;
+	} while (!atomic_cmpset_int(&pe_drm_masters, n, n - 1));
+	if (n == 1)
+		PE_initialize_console(NULL, kPEAcquireScreen);
 }
 
 static void

@@ -118,6 +118,8 @@ struct ioreg_virt {
 	bool		permanent;	/* IOResources: never retired */
 	ioreg_serializer_t *ser;	/* computed keys while live (#239) */
 	void		*ser_arg;
+	ioreg_ack_handler_t *ack;	/* IOREGIOCACK while live (#1066) */
+	void		*ack_arg;
 };
 
 struct ioreg_ent {
@@ -406,7 +408,9 @@ ioreg_linger_locked(struct ioreg_ent *e)
 
 /*
  * Copy a producer's extra keys into a property bag. The registry's own keys
- * win; only the types libIOKit converts (string, number, bool) are copied.
+ * win; only the types libIOKit converts are copied: string (CFString),
+ * number (CFNumber), bool (CFBoolean) and binary (CFData, an OSData on
+ * Darwin, e.g. IODisplayEDID; nextbsd/nextbsd#1064).
  */
 static void
 ioreg_bag_merge(nvlist_t *bag, const nvlist_t *extra)
@@ -431,6 +435,14 @@ ioreg_bag_merge(nvlist_t *bag, const nvlist_t *extra)
 		case NV_TYPE_BOOL:
 			nvlist_add_bool(bag, key, nvlist_get_bool(extra, key));
 			break;
+		case NV_TYPE_BINARY: {
+			const void *data;
+			size_t size;
+
+			data = nvlist_get_binary(extra, key, &size);
+			nvlist_add_binary(bag, key, data, size);
+			break;
+		}
 		default:
 			break;
 		}
@@ -1507,6 +1519,58 @@ ioreg_watch_flush(void)
 	sx_xunlock(&ioreg_watch_lock);
 }
 
+/*
+ * IOREGIOCACK (#1066): IOServiceAcknowledgeNotification. The caller must
+ * hold a live general interest watch on the entry, registered by its own
+ * process: only a client that could have heard the message may answer it.
+ * The entry's handler runs with no registry lock held.
+ */
+static int
+ioreg_ack(struct ioreg_ack *a, struct thread *td)
+{
+#ifdef COMPAT_MACH
+	struct ioreg_watch *w;
+	struct ioreg_ent *e;
+	ioreg_ack_handler_t *fn;
+	void *arg;
+	uint64_t client;
+
+	if (a->id == 0)
+		return (ENOENT);
+	sx_slock(&ioreg_lock);
+	e = ioreg_find_id_locked(a->id);
+	if (e == NULL || e->kind != IOREG_KIND_VIRTUAL ||
+	    e->state != IOREG_STATE_LIVE) {
+		sx_sunlock(&ioreg_lock);
+		return (ENOENT);
+	}
+	fn = e->virt->ack;
+	arg = e->virt->ack_arg;
+	sx_sunlock(&ioreg_lock);
+	if (fn == NULL)
+		return (EOPNOTSUPP);
+
+	client = 0;
+	sx_slock(&ioreg_watch_lock);
+	TAILQ_FOREACH(w, &ioreg_watches, link) {
+		if (w->target == a->id &&
+		    w->interest == IOREG_INTEREST_GENERAL &&
+		    w->pid == td->td_proc->p_pid &&
+		    !iokit_notify_port_dead(w->port)) {
+			client = w->client;
+			break;
+		}
+	}
+	sx_sunlock(&ioreg_watch_lock);
+	if (client == 0)
+		return (EPERM);
+	return (fn(arg, client, a->ref));
+#else
+	(void)a; (void)td;
+	return (ENOSYS);
+#endif
+}
+
 /* ---- /dev/ioregistry ---- */
 
 static d_ioctl_t ioreg_dev_ioctl;
@@ -1539,6 +1603,8 @@ ioreg_dev_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 	case IOREGIOCINTEREST:
 		return (ioreg_interest_register(
 		    (struct ioreg_interest_reg *)data));
+	case IOREGIOCACK:
+		return (ioreg_ack((struct ioreg_ack *)data, td));
 	default:
 		return (ENOTTY);
 	}
@@ -1793,6 +1859,51 @@ ioreg_publish_virtual(device_t parent, const char *name, const char *classname,
 }
 
 /*
+ * ioreg_publish_virtual_under: see sys/ioregistry.h. The parent must be a
+ * live virtual entry; the child's path is the parent's path plus its name.
+ */
+uint64_t
+ioreg_publish_virtual_under(uint64_t parent_id, const char *name,
+    const char *classname, nvlist_t *props)
+{
+	struct ioreg_ent *p, *e;
+	char *ppath;
+	uint64_t id;
+
+	if (name == NULL || name[0] == '\0' || classname == NULL ||
+	    classname[0] == '\0') {
+		if (props != NULL)
+			nvlist_destroy(props);
+		return (0);
+	}
+	if (props != NULL && nvlist_error(props) != 0) {
+		nvlist_destroy(props);
+		props = NULL;
+	}
+
+	ppath = malloc(IOREG_PATH_MAX, M_IOREG, M_WAITOK | M_ZERO);
+	sx_xlock(&ioreg_lock);
+	p = ioreg_find_id_locked(parent_id);
+	if (p == NULL || p->kind != IOREG_KIND_VIRTUAL ||
+	    p->state != IOREG_STATE_LIVE) {
+		sx_xunlock(&ioreg_lock);
+		free(ppath, M_IOREG);
+		if (props != NULL)
+			nvlist_destroy(props);
+		return (0);
+	}
+	strlcpy(ppath, p->virt->node.path, IOREG_PATH_MAX);
+	e = ioreg_virt_insert_locked(parent_id, ppath, name, classname, props,
+	    false);
+	id = e->id;
+	sx_xunlock(&ioreg_lock);
+	free(ppath, M_IOREG);
+
+	ioreg_virt_arrive(id);
+	return (id);
+}
+
+/*
  * ioreg_retire_virtual: see sys/ioregistry.h. DEPART is sent directly, as for
  * a newbus detach; a still-queued ARRIVE for the id is dropped at flush time
  * because the entry is no longer live.
@@ -1892,6 +2003,27 @@ ioreg_set_serializer(uint64_t id, ioreg_serializer_t *fn, void *arg)
 	}
 	e->virt->ser = fn;
 	e->virt->ser_arg = (fn != NULL) ? arg : NULL;
+	sx_xunlock(&ioreg_lock);
+	return (0);
+}
+
+/*
+ * ioreg_set_ack_handler: see sys/ioregistry.h. As ioreg_set_serializer.
+ */
+int
+ioreg_set_ack_handler(uint64_t id, ioreg_ack_handler_t *fn, void *arg)
+{
+	struct ioreg_ent *e;
+
+	sx_xlock(&ioreg_lock);
+	e = ioreg_find_id_locked(id);
+	if (e == NULL || e->kind != IOREG_KIND_VIRTUAL ||
+	    e->state != IOREG_STATE_LIVE) {
+		sx_xunlock(&ioreg_lock);
+		return (ENOENT);
+	}
+	e->virt->ack = fn;
+	e->virt->ack_arg = (fn != NULL) ? arg : NULL;
 	sx_xunlock(&ioreg_lock);
 	return (0);
 }
