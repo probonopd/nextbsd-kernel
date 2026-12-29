@@ -153,3 +153,4 @@
 0178-NextBSD-axp81x-clear-latched-interrupts-before-enabl.patch
 0179-NextBSD-axp81x-do-not-report-unread-sensors.patch
 0180-NextBSD-axp81x-let-a-rail-settle-after-a-voltage-cha.patch
+0181-NextBSD-cpufreq_dt-back-out-with-the-saved-voltage-a.patch
