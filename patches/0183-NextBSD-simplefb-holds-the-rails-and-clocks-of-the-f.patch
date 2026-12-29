@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:00:05 +0100
+Subject: [PATCH 183/188] NextBSD: simplefb holds the rails and clocks of the
+ firmware picture
+
+vcc-hdmi is only referenced by the simple-framebuffer node, so
+regulator(9) switched it off and HDMI went dark unless
+hw.regulator.disable_unused=0 was set. Enable the supplies and clocks of
+every okay /chosen framebuffer before unused rails are switched off.
+---
+ sys/conf/files                             |   1 +
+ sys/dev/vt/hw/simplefb/simplefb_supplies.c | 106 +++++++++++++++++++++
+ 2 files changed, 107 insertions(+)
+ create mode 100644 sys/dev/vt/hw/simplefb/simplefb_supplies.c
+
+diff --git a/sys/conf/files b/sys/conf/files
+index 251dd11f..df428827 100644
+--- a/sys/conf/files
++++ b/sys/conf/files
+@@ -3551,6 +3551,7 @@ dev/vt/font/vt_font_default.c	optional vt
+ dev/vt/font/vt_mouse_cursor.c	optional vt
+ dev/vt/hw/efifb/efifb.c		optional vt_efifb
+ dev/vt/hw/simplefb/simplefb.c	optional vt_simplefb fdt
++dev/vt/hw/simplefb/simplefb_supplies.c	optional vt_simplefb fdt clk regulator
+ dev/vt/hw/vbefb/vbefb.c		optional vt_vbefb
+ dev/vt/hw/fb/vt_fb.c		optional vt
+ dev/vt/hw/vga/vt_vga.c		optional vt vt_vga
+diff --git a/sys/dev/vt/hw/simplefb/simplefb_supplies.c b/sys/dev/vt/hw/simplefb/simplefb_supplies.c
+new file mode 100644
+index 00000000..d5ed4252
+--- /dev/null
++++ b/sys/dev/vt/hw/simplefb/simplefb_supplies.c
+@@ -0,0 +1,106 @@
++/*
++ * Copyright (c) 2026 Simon Peter
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * A simple-framebuffer node lists the power rails and clocks that keep the
++ * firmware's picture alive. The console cannot claim them, since it starts
++ * before any regulator or clock driver, so claim them here: after the drivers
++ * have attached and before unused regulators are switched off.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/bus.h>
++#include <sys/errno.h>
++#include <sys/kernel.h>
++
++#include <dev/clk/clk.h>
++#include <dev/ofw/openfirm.h>
++#include <dev/ofw/ofw_bus.h>
++#include <dev/ofw/ofw_bus_subr.h>
++#include <dev/regulator/regulator.h>
++
++#define	PROP_NAME_MAX	64
++#define	SUPPLY_SUFFIX	"-supply"
++
++static void
++simplefb_enable_supplies(phandle_t node)
++{
++	char name[PROP_NAME_MAX], next[PROP_NAME_MAX];
++	regulator_t reg;
++	size_t len, suffix;
++	int error;
++
++	suffix = strlen(SUPPLY_SUFFIX);
++	name[0] = '\0';
++	while (OF_nextprop(node, name, next, sizeof(next)) > 0) {
++		strlcpy(name, next, sizeof(name));
++		len = strlen(name);
++		if (len <= suffix ||
++		    strcmp(name + len - suffix, SUPPLY_SUFFIX) != 0) {
++			continue;
++		}
++		error = regulator_get_by_ofw_property(root_bus, node, name,
++		    &reg);
++		if (error == 0) {
++			error = regulator_enable(reg);
++		}
++		if (error != 0) {
++			printf("simplefb: cannot hold %s: error %d\n", name,
++			    error);
++		}
++	}
++}
++
++static void
++simplefb_enable_clocks(phandle_t node)
++{
++	clk_t clk;
++	int error, i, nclocks;
++
++	/* A node without the property keeps nothing alive. */
++	if (ofw_bus_parse_xref_list_get_length(node, "clocks", "#clock-cells",
++	    &nclocks) != 0) {
++		return;
++	}
++	for (i = 0; i < nclocks; i++) {
++		error = clk_get_by_ofw_index(root_bus, node, i, &clk);
++		if (error == 0) {
++			error = clk_enable(clk);
++		}
++		/*
++		 * A clock whose controller has no driver here cannot be gated
++		 * either.
++		 */
++		if (error != 0 && bootverbose) {
++			printf("simplefb: cannot hold clock %d: error %d\n", i,
++			    error);
++		}
++	}
++}
++
++static void
++simplefb_hold_resources(void *dummy __unused)
++{
++	phandle_t chosen, node;
++
++	chosen = OF_finddevice("/chosen");
++	if (chosen == -1) {
++		return;
++	}
++	for (node = OF_child(chosen); node != 0; node = OF_peer(node)) {
++		if (!ofw_bus_node_is_compatible(node, "simple-framebuffer") ||
++		    !ofw_bus_node_status_okay(node)) {
++			continue;
++		}
++		simplefb_enable_supplies(node);
++		simplefb_enable_clocks(node);
++	}
++}
++
++/* regulator(9) switches unused rails off at SI_SUB_LAST, SI_ORDER_ANY. */
++SYSINIT(simplefb_hold, SI_SUB_LAST, SI_ORDER_MIDDLE, simplefb_hold_resources,
++    NULL);
