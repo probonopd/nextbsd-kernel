@@ -135,3 +135,4 @@
 0160-NextBSD-vt-4-renders-the-video-console-s-terminal.patch
 0161-NextBSD-vt-4-has-no-window-layer.patch
 0184-NextBSD-ccu_a64-module-clocks-for-I2S0-and-I2S1.patch
+0185-NextBSD-aw_i2s-follow-the-card-s-clock-master-on-sun.patch
