@@ -159,3 +159,4 @@
 0184-NextBSD-ccu_a64-module-clocks-for-I2S0-and-I2S1.patch
 0185-NextBSD-aw_i2s-follow-the-card-s-clock-master-on-sun.patch
 0186-NextBSD-mmccam-show-how-far-finding-the-SD-card-got.patch
+0187-NextBSD-build-the-Allwinner-IR-receiver-driver-as-a-.patch
