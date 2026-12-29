@@ -140,3 +140,4 @@
 0165-NextBSD-axp81x-let-the-interrupt-handler-sleep.patch
 0166-NextBSD-axp81x-do-not-read-past-the-regulator-table.patch
 0177-NextBSD-aw_r_intc-drives-the-NMI-for-three-cell-tree.patch
+0178-NextBSD-axp81x-clear-latched-interrupts-before-enabl.patch
