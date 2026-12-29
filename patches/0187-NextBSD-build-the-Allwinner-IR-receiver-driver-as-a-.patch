@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:00:05 +0100
+Subject: [PATCH] NextBSD: build the Allwinner IR receiver driver as a
+ module
+
+aw_cir.c is only in NOTES, so no NextBSD kernel or kext had a driver for
+the IR receiver of Allwinner boards. A module with a PNP table lets the
+kext autoload when the device tree node is enabled.
+---
+ sys/arm/allwinner/aw_cir.c            |  2 ++
+ sys/modules/allwinner/Makefile        |  1 +
+ sys/modules/allwinner/aw_cir/Makefile | 15 +++++++++++++++
+ 3 files changed, 18 insertions(+)
+ create mode 100644 sys/modules/allwinner/aw_cir/Makefile
+
+diff --git a/sys/arm/allwinner/aw_cir.c b/sys/arm/allwinner/aw_cir.c
+index 5ebb57f4..f5ef244c 100644
+--- a/sys/arm/allwinner/aw_cir.c
++++ b/sys/arm/allwinner/aw_cir.c
+@@ -556,3 +556,5 @@ static driver_t aw_ir_driver = {
+ 
+ DRIVER_MODULE(aw_ir, simplebus, aw_ir_driver, 0, 0);
+ MODULE_DEPEND(aw_ir, evdev, 1, 1, 1);
++/* kextd matches the module to the device tree node through this table. */
++SIMPLEBUS_PNP_INFO(compat_data);
+diff --git a/sys/modules/allwinner/Makefile b/sys/modules/allwinner/Makefile
+index c74d7722..e5c86277 100644
+--- a/sys/modules/allwinner/Makefile
++++ b/sys/modules/allwinner/Makefile
+@@ -1,6 +1,7 @@
+ # Build modules specific to Allwinner.
+ 
+ SUBDIR = \
++	aw_cir \
+ 	aw_mmc \
+ 	aw_pwm \
+ 	aw_rtc \
+diff --git a/sys/modules/allwinner/aw_cir/Makefile b/sys/modules/allwinner/aw_cir/Makefile
+new file mode 100644
+index 00000000..400b1103
+--- /dev/null
++++ b/sys/modules/allwinner/aw_cir/Makefile
+@@ -0,0 +1,15 @@
++.PATH: ${SRCTOP}/sys/arm/allwinner
++
++KMOD=	aw_cir
++SRCS=	aw_cir.c
++
++SRCS+=	\
++	bus_if.h \
++	clknode_if.h \
++	device_if.h \
++	hwreset_if.h \
++	ofw_bus_if.h \
++	opt_evdev.h \
++	opt_kbd.h
++
++.include <bsd.kmod.mk>
